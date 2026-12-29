@@ -105,11 +105,16 @@ export function registerPendingSongHandlers(router: Router, pendingService: Pend
       const status = params.status && params.status !== 'all' ? asStatus(params.status) : 'all';
       const csv = await pendingService.exportCsv(status || 'all');
       const stamp = new Date().toISOString().slice(0, 10);
+      const filename = `pending-songs-${stamp}.csv`;
+      // 前端（Lynx）只能走宿主 apiRequest 拿 JSON，因此支持 format=json 返回文本内容
+      if (params.format === 'json') {
+        return jsonResponse({ success: true, data: { filename, csv } });
+      }
       return {
         statusCode: 200,
         headers: {
           'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="pending-songs-${stamp}.csv"`,
+          'Content-Disposition': `attachment; filename="${filename}"`,
           'Cache-Control': 'no-store',
         },
         body: csv,

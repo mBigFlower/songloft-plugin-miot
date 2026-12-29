@@ -3,7 +3,12 @@
 
 /// <reference types="@songloft/plugin-sdk" />
 
+import { matchesArtistCredit, prepareSongMatch, prepareVoiceField, prepareVoiceQuery, VOICE_SEARCH_BUDGET_MS } from './song_match';
+import { VoiceSongIndex, type VoiceIndexEntry, type VoiceTrack } from './voice_index';
 import { segmentQuery, toPinyin } from './segmenter';
+import { traditionalToSimplifiedMap } from '../data/traditional-to-simplified-map';
+import { allSongsPlaylist, ALL_SONGS_PLAYLIST_NAME, isAllSongsPlaylist, loadAllSongs } from '../player/library_playlist';
+import { chineseToNumber } from '../sleep_timer/index';
 
 // ===== 类型定义 =====
 
@@ -13,20 +18,12 @@ export interface IndexedSong {
   title: string;
   artist: string;
   album: string;
-  titleLower: string;   // 归一化匹配键（小写+剥装饰标点），字段名沿用 Lower
+  titleLower: string;   // 归一化匹配键（简体+小写+剥装饰标点），字段名沿用 Lower
   artistLower: string;  // 归一化匹配键
   albumLower: string;   // 归一化匹配键
   titlePinyin: string;  // 拼音（无声调、空格分隔）用于同音字匹配
   artistPinyin: string;
   albumPinyin: string;
-}
-
-/** 按歌手搜索的歌曲位置信息 */
-export interface ArtistSongLocation {
-  songId: number;
-  playlistId: number;
-  songTitle: string;
-  artist: string;
 }
 
 /** 歌曲在歌单中的位置信息（用于语音口令播放歌曲） */
@@ -37,6 +34,25 @@ export interface SongLocation {
   songIndex: number;
   songTitle: string;
   artist: string;
+}
+
+type LibrarySong = NonNullable<Awaited<ReturnType<typeof songloft.songs.getById>>>;
+
+type VoiceSongResult =
+  | { source: 'local_index'; loc: SongLocation; matchScore: number }
+  | { source: 'remote_song'; song: LibrarySong; matchScore: number };
+
+interface PlaylistPosition {
+  playlist: IndexedPlaylist;
+  order: number;
+  songIndex: number;
+}
+
+interface VoiceMatch {
+  entry: VoiceIndexEntry;
+  score: number;
+  fromLibrary: boolean;
+  position?: PlaylistPosition;
 }
 
 /** 索引中的歌单信息 */
@@ -174,10 +190,100 @@ function fuzzyScoreLower(keywordLower: string, candidateLower: string): number {
   return 0;
 }
 
-/** 薄包装：接收原始大小写字符串，供 playlist 等非热路径使用。 */
-function fuzzyScore(keyword: string, candidate: string): number {
-  if (!keyword || !candidate) return 0;
-  return fuzzyScoreLower(keyword.toLowerCase(), candidate.toLowerCase());
+const PLAYLIST_NUMBER_CHAR = /[0-9０-９〇零一二两兩三四五六七八九十百千万萬亿億]/;
+const PLAYLIST_TITLE_PUNCTUATION = /[_\-‐‑–—.．。!?！？:：,，、/()[\]（）【】《》]/;
+const PLAYLIST_EPISODE_SUFFIX = new RegExp(`(?:第\\s*)?(${PLAYLIST_NUMBER_CHAR.source}+)\\s*([集章节卷部季册回期话話])?$`);
+
+type PlaylistSubstringMatch = 'none' | 'partial_number' | 'substring' | 'title_part';
+
+interface NumberedPlaylistTitle {
+  title: string;
+  number: string;
+  unit?: string;
+}
+
+function isPlaylistTitleBoundary(char: string): boolean {
+  return !char || /\s/.test(char) || PLAYLIST_TITLE_PUNCTUATION.test(char);
+}
+
+/** 区分独立标题片段、普通包含和截断数字的包含。 */
+function classifyPlaylistSubstring(text: string, term: string): PlaylistSubstringMatch {
+  if (!term) return 'none';
+  const startsWithNumber = PLAYLIST_NUMBER_CHAR.test(term[0] ?? '');
+  const endsWithNumber = PLAYLIST_NUMBER_CHAR.test(term[term.length - 1] ?? '');
+  let match: PlaylistSubstringMatch = 'none';
+  for (let offset = text.indexOf(term); offset >= 0; offset = text.indexOf(term, offset + 1)) {
+    const before = text[offset - 1] ?? '';
+    const after = text[offset + term.length] ?? '';
+    if ((startsWithNumber && PLAYLIST_NUMBER_CHAR.test(before)) || (endsWithNumber && PLAYLIST_NUMBER_CHAR.test(after))) {
+      if (match === 'none') match = 'partial_number';
+      continue;
+    }
+    if (isPlaylistTitleBoundary(before) && isPlaylistTitleBoundary(after)) {
+      return 'title_part';
+    }
+    match = 'substring';
+  }
+  return match;
+}
+
+function scorePlaylistName(keyword: string, candidate: string): number {
+  const match = classifyPlaylistSubstring(candidate, keyword);
+  if (match === 'partial_number' || (match === 'none' && classifyPlaylistSubstring(keyword, candidate) === 'partial_number')) {
+    return 0;
+  }
+  const score = fuzzyScoreLower(keyword, candidate);
+  // 独立标题片段高于普通包含（50+），低于全名精确匹配（100）。
+  return match === 'title_part' && candidate !== keyword ? score + 25 : score;
+}
+
+function normalizePlaylistNumber(text: string): string | null {
+  const normalized = text.normalize('NFKC').replace(/〇/g, '零').replace(/兩/g, '两');
+  const digits = /\d/.test(normalized) ? normalized : chineseToNumber(normalized);
+  return /^\d+$/.test(digits) ? digits.replace(/^0+(?=\d)/, '') : null;
+}
+
+/** 从「故事17」「故事第十七集」或带「第」的独立编号提取集号。 */
+function parseNumberedPlaylistTitle(part: string): NumberedPlaylistTitle | null {
+  const match = PLAYLIST_EPISODE_SUFFIX.exec(part);
+  if (!match) return null;
+  const title = part.slice(0, match.index).trimEnd();
+  if (!title && !part.startsWith('第')) return null;
+  const number = normalizePlaylistNumber(match[1]);
+  return number === null ? null : { title, number, unit: match[2] };
+}
+
+function getNumberedPlaylistTitle(name: string): NumberedPlaylistTitle | null {
+  const parts = name.split(PLAYLIST_TITLE_PUNCTUATION).map(part => part.trim()).filter(Boolean);
+  // 正文编号优先于「17_」这类排序前缀，副标题里的编号不能覆盖正文。
+  for (const [index, part] of parts.entries()) {
+    const episode = parseNumberedPlaylistTitle(part);
+    if (episode?.title) return episode;
+    const previousTitle = parts[index - 1];
+    if (previousTitle && normalizePlaylistNumber(previousTitle) === null) {
+      // 「故事：第17集」和「故事-17」的分隔符位于标题与集号之间。
+      const separatedEpisode = episode ?? parseNumberedPlaylistTitle(`第${part}`);
+      if (separatedEpisode?.title === '') return { ...separatedEpisode, title: previousTitle };
+    }
+    if (episode) return episode;
+  }
+  const [prefix, title] = parts;
+  const number = title ? normalizePlaylistNumber(prefix) : null;
+  return number === null ? null : { title, number };
+}
+
+function scoreNumberedPlaylistName(query: string, requested: NumberedPlaylistTitle, candidate: string): number {
+  if (query === candidate) return 100;
+  const episode = getNumberedPlaylistTitle(candidate);
+  if (!episode) {
+    // 保留「周一」搜「周一摇滚」这类完整字面命中，编辑距离不能猜集号。
+    return candidate.includes(query) ? scorePlaylistName(query, candidate) : 0;
+  }
+  if (requested.number !== episode.number) return 0;
+  if (requested.unit && episode.unit && requested.unit !== episode.unit) return 0;
+  const score = requested.title ? scorePlaylistName(requested.title, episode.title) : 100;
+  // 集号核对通过后按正文匹配度排序。带前缀、后缀或口语数字的正文命中属于独立标题匹配。
+  return score === 100 ? 75 + 1 / Array.from(candidate).length : score;
 }
 
 /**
@@ -189,6 +295,8 @@ function fuzzySearchList<T>(
   items: T[],
   getText: (item: T) => string,
   limit: number,
+  normalizeText: (text: string) => string = text => text.toLowerCase(),
+  scoreMatch: (keyword: string, candidate: string) => number = fuzzyScoreLower,
 ): T[] {
   if (!query || items.length === 0) return [];
 
@@ -202,26 +310,26 @@ function fuzzySearchList<T>(
   const scored: ScoredResult<T>[] = [];
 
   for (const item of items) {
-    const text = getText(item);
+    const textLower = normalizeText(getText(item));
 
     if (terms.length === 1) {
       // 单词直接评分
-      const score = fuzzyScore(terms[0], text);
+      const score = scoreMatch(normalizeText(terms[0]), textLower);
       if (score > 0) {
         scored.push({ item, score });
       }
     } else {
       // 多词搜索：所有词都需要在目标中出现（子串包含），取最低分
-      const textLower = text.toLowerCase();
       let allMatch = true;
       let minScore = Infinity;
 
       for (const term of terms) {
-        if (!textLower.includes(term.toLowerCase())) {
+        const termLower = normalizeText(term);
+        if (!textLower.includes(termLower)) {
           allMatch = false;
           break;
         }
-        const s = fuzzyScore(term, text);
+        const s = scoreMatch(termLower, textLower);
         if (s < minScore) minScore = s;
       }
 
@@ -254,6 +362,9 @@ const TOKEN_FUZZY_MIN_LEN = 2;
 /** 轻量索引构建分片大小：只做字段整理/小写，批量让出 QuickJS VM。 */
 const LIGHT_INDEX_BATCH_SIZE = 300;
 
+/** 冷启动索引刷新失败后的重试间隔。 */
+const INDEX_REFRESH_RETRY_DELAYS_MS = [500, 1_000];
+
 /** 歌单歌曲预拉并发数，避免一次性 Promise.all 压垮低配机器。 */
 const PLAYLIST_FETCH_CONCURRENCY = 3;
 
@@ -265,7 +376,6 @@ const PLAYLIST_FETCH_CONCURRENCY = 3;
 const PLAYLIST_CACHE_WAIT_MS = 3000;
 
 /** 独立歌曲 miss 后的全量刷新冷却，避免每条未命中口令都重建索引。 */
-const STANDALONE_REFRESH_COOLDOWN_MS = 60_000;
 
 /** 歌单 miss 后的全量刷新冷却，避免每条未命中口令都重建索引（与独立歌曲路径对称）。 */
 const PLAYLIST_REFRESH_COOLDOWN_MS = 60_000;
@@ -288,6 +398,7 @@ const pinyinCache = new Map<string, string>();
 interface QueryTokens {
   tokens: string[];
   pys: string[];
+  voiceScore?: (title: string, artist: string, artistRaw?: string) => number;
 }
 
 function yieldToRuntime(): Promise<void> {
@@ -296,6 +407,18 @@ function yieldToRuntime(): Promise<void> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function withinDeadline<T>(request: Promise<T>, deadline: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), Math.max(0, deadline - Date.now()));
+    });
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function rememberPinyin(key: string, value: string): void {
@@ -323,22 +446,29 @@ function getCachedPinyin(text: string): string {
 }
 
 /**
- * 匹配用归一化：转小写并剥离空格、装饰性括号与标点。
+ * 匹配用归一化：繁体折叠为简体、转小写并剥离空格、装饰性括号与标点。
+ * 查询与索引使用同一静态字表，避免简繁差异被字面校验拒绝；不放宽同音字匹配。
  * 使「明天，你好」「《明天你好》」「【Hi-res】」这类装饰标题能与纯歌名 query 连续子串比对
  * （例如外部搜索导入的 B 站装饰标题）。只用于生成匹配字段，不影响展示用的原始 title。
  */
 function normalizeForMatch(s: string): string {
-  return (s || '')
+  return Array.from(s || '', ch => traditionalToSimplifiedMap[ch] ?? ch).join('')
     .toLowerCase()
     .replace(/[\s　《》【】「」『』〔〕〈〉（）()\[\]{}，,。.、·!！?？~～—\-_:：;；'"'"…]/g, '');
 }
 
+/** 从「Eric周兴哲」一类双语署名提取完整中文名。 */
+function bilingualArtistChineseName(artist: string): string {
+  const match = /^(?:[a-z]+\s*([\u3400-\u9fff]{2,})|([\u3400-\u9fff]{2,})\s*[a-z]+)$/i.exec((artist || '').trim());
+  return match ? normalizeForMatch(match[1] ?? match[2]) : '';
+}
+
 /** 对 query 分词并预算每个 token 的拼音，供跨字段匹配复用（每次搜索算一次） */
-function tokenizeQuery(query: string): QueryTokens {
+function tokenizeQuery(query: string, threshold?: number): QueryTokens {
   // token 与索引匹配字段用同一归一化，保证「明天你好」能命中装饰标题「明天，你好」。
   const tokens = segmentQuery(query).map(normalizeForMatch).filter(t => t.length > 0);
   const pys = tokens.map(t => (Array.from(t).length >= TOKEN_FUZZY_MIN_LEN ? getCachedPinyin(t) : ''));
-  return { tokens, pys };
+  return { tokens, pys, voiceScore: threshold === undefined ? undefined : prepareSongMatch(query) };
 }
 
 function isCJKRune(ch: string): boolean {
@@ -404,7 +534,9 @@ function scoreSongTokens(
   q: QueryTokens,
   titleLower: string, artistLower: string, albumLower: string,
   titlePy: string, artistPy: string, albumPy: string,
+  artistRaw = artistLower,
 ): number {
+  if (q.voiceScore) return q.voiceScore(titleLower, artistLower, artistRaw);
   const { tokens, pys } = q;
   if (tokens.length === 0) return 0;
   if (!isCJKDirectMatch(tokens, titleLower, artistLower)) return 0;
@@ -441,17 +573,17 @@ export class IndexingManager {
   private songs: IndexedSong[] = [];
   private playlists: IndexedPlaylist[] = [];
   private playlistSongsCache: Map<number, CachedPlaylistSong[]> = new Map();
+  private voiceLibrary = new VoiceSongIndex();
+  private readonly voicePlaylists = new VoiceSongIndex();
+  private playlistOrder = new Map<number, { playlist: IndexedPlaylist; order: number }>();
   private lastRefreshTime: number = 0;
-  private isRefreshing: boolean = false;
   private indexReady: boolean = false;
-  private lastStandaloneRefreshTime: number = 0;
   private lastPlaylistRefreshTime: number = 0;
   private pendingRefreshPromise: Promise<RefreshResult> | null = null;
 
   // ===== 歌单歌曲缓存的加载状态机 =====
   // 加载轮次刻意与 refresh 解耦：旧实现把缓存加载挂在 refresh 代际（refreshGeneration）上，
-  // 任何一次新 refresh 都会把在飞的加载整轮丢弃重来，而 findStandaloneSongByName 每次 miss
-  // 都会 refresh 一次 → 大曲库/低配机上缓存永远加载不完
+  // 任意请求触发 refresh 都可能把在飞的加载整轮丢弃重来，导致大曲库缓存永远加载不完
   // （songloft-org/songloft-plugin-miot#62 的活锁）。
   /** 当前生效的加载轮次；旧轮次发现 token 变了就自行退出。 */
   private playlistCacheToken: number = 0;
@@ -468,7 +600,11 @@ export class IndexingManager {
     this.configManager = configManager ?? null;
   }
 
-  private async buildSongIndex(rawSongs: any[]): Promise<IndexedSong[]> {
+  private get isRefreshing(): boolean {
+    return this.pendingRefreshPromise !== null;
+  }
+
+  private async buildSongIndex(rawSongs: any[], voice: VoiceSongIndex): Promise<IndexedSong[]> {
     const out: IndexedSong[] = [];
     for (let i = 0; i < rawSongs.length; i++) {
       const song = rawSongs[i];
@@ -478,7 +614,7 @@ export class IndexingManager {
       const titleNorm = normalizeForMatch(title);
       const artistNorm = normalizeForMatch(artist);
       const albumNorm = normalizeForMatch(album);
-      out.push({
+      const entry = {
         id: song.id,
         title,
         artist,
@@ -489,7 +625,9 @@ export class IndexingManager {
         titlePinyin: getCachedPinyin(titleNorm),
         artistPinyin: getCachedPinyin(artistNorm),
         albumPinyin: getCachedPinyin(albumNorm),
-      });
+      };
+      out.push(entry);
+      voice.add(entry, i);
 
       if (i > 0 && i % LIGHT_INDEX_BATCH_SIZE === 0) {
         await yieldToRuntime();
@@ -536,10 +674,36 @@ export class IndexingManager {
     const alive = new Set(playlists.map(p => p.id));
     for (const id of Array.from(this.playlistSongsCache.keys())) {
       if (!alive.has(id)) {
+        this.replaceCachedPlaylistSongs(id, []);
         this.playlistSongsCache.delete(id);
         this.playlistCacheLoadedIds.delete(id);
       }
     }
+  }
+
+  private addPlaylistPosition(playlistId: number, song: CachedPlaylistSong, songIndex: number): VoiceIndexEntry {
+    const entry = this.voicePlaylists.add(song, 0, this.voiceLibrary.find(song));
+    entry.positions ??= new Map();
+    if (!entry.positions.has(playlistId)) entry.positions.set(playlistId, songIndex);
+    return entry;
+  }
+
+  private replaceCachedPlaylistSongs(playlistId: number, songs: CachedPlaylistSong[]): void {
+    const previous = new Set<VoiceIndexEntry>();
+    for (const song of this.playlistSongsCache.get(playlistId) ?? []) {
+      const entry = this.voicePlaylists.find(song);
+      if (entry) {
+        entry.positions?.delete(playlistId);
+        previous.add(entry);
+      }
+    }
+    for (const [index, song] of songs.entries()) {
+      previous.delete(this.addPlaylistPosition(playlistId, song, index));
+    }
+    for (const entry of previous) {
+      if (!entry.positions?.size) this.voicePlaylists.delete(entry);
+    }
+    this.playlistSongsCache.set(playlistId, songs);
   }
 
   /**
@@ -565,7 +729,9 @@ export class IndexingManager {
         try {
           const plSongs = (await songloft.playlists.getSongs(pl.id, { limit: 100000, brief: true } as any)) ?? [];
           if (token !== this.playlistCacheToken) return;
-          this.playlistSongsCache.set(pl.id, await this.buildCachedPlaylistSongs(plSongs));
+          const cachedSongs = await this.buildCachedPlaylistSongs(plSongs);
+          if (token !== this.playlistCacheToken) return;
+          this.replaceCachedPlaylistSongs(pl.id, cachedSongs);
           this.playlistCacheLoadedIds.add(pl.id);
           loaded++;
         } catch (e) {
@@ -648,7 +814,7 @@ export class IndexingManager {
       return this.pendingRefreshPromise;
     }
 
-    const promise = this.doRefresh();
+    const promise = this.refreshWithRetry();
     this.pendingRefreshPromise = promise;
     try {
       return await promise;
@@ -659,8 +825,18 @@ export class IndexingManager {
     }
   }
 
+  private async refreshWithRetry(): Promise<RefreshResult> {
+    const retryDelays = this.indexReady ? [] : INDEX_REFRESH_RETRY_DELAYS_MS;
+    let result = await this.doRefresh();
+    for (const delay of retryDelays) {
+      if (result.success) break;
+      await sleep(delay);
+      result = await this.doRefresh();
+    }
+    return result;
+  }
+
   private async doRefresh(): Promise<RefreshResult> {
-    this.isRefreshing = true;
     try {
       // 1. 获取歌单列表（桥接直接返回数组）
       const rawPlaylists = (await songloft.playlists.list()) ?? [];
@@ -682,16 +858,19 @@ export class IndexingManager {
         nameLower: pl.name.toLowerCase(),
         songCount: (pl as any).song_count ?? (pl as any).songCount ?? 0,
       }));
-      const newSongs = await this.buildSongIndex(rawSongs);
+      const voiceLibrary = new VoiceSongIndex();
+      const newSongs = await this.buildSongIndex(rawSongs, voiceLibrary);
 
       // 4. 歌曲列表到达后立即 ready；歌单歌曲缓存改为后台加载，避免低配设备长时间阻塞。
       this.playlists = newPlaylists;
+      this.playlistOrder = new Map(newPlaylists.map((playlist, order) => [playlist.id, { playlist, order }]));
       this.songs = newSongs;
+      this.voiceLibrary = voiceLibrary;
       this.lastRefreshTime = Date.now();
       this.indexReady = true;
 
       // 已删除的歌单立刻从缓存里剪掉。改成增量提交后缓存不再被整体替换，若只等轮次收尾
-      // 才收敛，findSongsByArtist / findSongByName 会在整轮加载期间一直返回失效歌单的位置。
+      // 才收敛，语音点歌会在整轮加载期间一直返回失效歌单的位置。
       this.prunePlaylistCache(newPlaylists);
       this.schedulePlaylistCacheLoad(newPlaylists);
 
@@ -704,8 +883,6 @@ export class IndexingManager {
         this.indexReady = false;
       }
       return { success: false, songCount: this.songs.length, playlistCount: this.playlists.length };
-    } finally {
-      this.isRefreshing = false;
     }
   }
 
@@ -714,17 +891,19 @@ export class IndexingManager {
       return true;
     }
 
-    const deadline = Date.now() + Math.max(0, timeoutMs);
-    if (!this.pendingRefreshPromise) {
-      void this.refresh();
-    }
+    const refresh = this.refresh();
+    if (timeoutMs <= 0) return false;
 
-    while (!this.indexReady && Date.now() < deadline) {
-      const remaining = deadline - Date.now();
-      await sleep(Math.min(100, Math.max(1, remaining)));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([refresh, timeout]);
+      return this.indexReady;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
-
-    return this.indexReady;
   }
 
   /**
@@ -790,16 +969,34 @@ export class IndexingManager {
 
   /**
    * 模糊搜索歌单（用于语音口令匹配）
-   * 按匹配度排序：精确匹配 > 开头匹配 > 包含匹配
+   * 按匹配度排序：全名精确匹配 > 独立标题片段 > 普通包含 > 编辑距离
    * @param query - 搜索关键词
    * @returns 最多10个匹配结果
    */
   searchPlaylist(query: string): IndexedPlaylist[] {
+    // 空查询视为「列出全部歌单」：无歌单名口令（"放音乐"/"放歌单"）用它挑默认歌单。
+    // 不能交给 fuzzySearchList——它对空 query 直接返回 []，导致冷启动、无活跃歌单时
+    // 口令必报「No playlists available」（songloft-org/songloft-plugin-miot#113）。
+    if (!query || !query.trim()) {
+      return this.playlists.slice(0, MAX_SEARCH_RESULTS);
+    }
+    const name = query.trim().toLowerCase();
+    const episode = getNumberedPlaylistTitle(name);
+    if (episode) {
+      return this.playlists
+        .map(item => ({ item, score: scoreNumberedPlaylistName(name, episode, item.nameLower) }))
+        .filter(result => result.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, MAX_SEARCH_RESULTS)
+        .map(result => result.item);
+    }
     return fuzzySearchList(
       query,
       this.playlists,
       pl => pl.name,
       MAX_SEARCH_RESULTS,
+      undefined,
+      scorePlaylistName,
     );
   }
 
@@ -808,10 +1005,10 @@ export class IndexingManager {
    * @param query - 搜索关键词
    * @returns 最多10个匹配结果
    */
-  searchSong(query: string): IndexedSong[] {
+  searchSong(query: string, threshold?: number): IndexedSong[] {
     if (!query || !query.trim()) return [];
 
-    const q = tokenizeQuery(query);
+    const q = tokenizeQuery(query, threshold);
     if (q.tokens.length === 0) return [];
 
     const scored: ScoredResult<IndexedSong>[] = [];
@@ -820,8 +1017,9 @@ export class IndexingManager {
         q,
         song.titleLower, song.artistLower, song.albumLower,
         song.titlePinyin, song.artistPinyin, song.albumPinyin,
+        song.artist,
       );
-      if (score > 0) {
+      if (score > 0 && score >= (threshold ?? 0)) {
         scored.push({ item: song, score });
       }
     }
@@ -865,7 +1063,7 @@ export class IndexingManager {
    * 语音口令会误报「未找到歌单」（songloft-org/songloft-plugin-miot#84）。
    * 先查内存索引，miss 时触发一次带冷却的全量刷新再重试，捡回新建歌单。
    *
-   * 与 findStandaloneSongByName 的刷新策略对称：只有真 miss 才 refresh，
+   * 只有真 miss 才 refresh，
    * 且带冷却，避免每条未命中口令都重建索引。
    *
    * @param name - 歌单名称
@@ -873,6 +1071,7 @@ export class IndexingManager {
    */
   async findPlaylistByNameWithRefresh(name: string): Promise<IndexedPlaylist | null> {
     if (!name) return null;
+    if (name.trim() === ALL_SONGS_PLAYLIST_NAME) return this.loadAllSongsPlaylist();
 
     let result = this.findPlaylistByName(name);
     if (result) return result;
@@ -913,6 +1112,7 @@ export class IndexingManager {
    */
   async getPlaylistByIdWithRefresh(id: number): Promise<IndexedPlaylist | null> {
     if (!id || isNaN(id)) return null;
+    if (isAllSongsPlaylist(id)) return this.loadAllSongsPlaylist();
 
     let result = this.getPlaylistById(id);
     if (result) return result;
@@ -932,6 +1132,11 @@ export class IndexingManager {
     return result;
   }
 
+  private async loadAllSongsPlaylist(): Promise<IndexedPlaylist> {
+    const playlist = allSongsPlaylist((await loadAllSongs()).length);
+    return { id: playlist.id, name: playlist.name, nameLower: playlist.name, songCount: playlist.song_count };
+  }
+
   /**
    * 在指定歌单中按歌曲名称查找索引位置
    * 先精确匹配（忽略大小写），再回退模糊搜索
@@ -940,17 +1145,18 @@ export class IndexingManager {
    * @returns { index, found }，index 为歌曲在歌单中的位置
    */
   async findSongInPlaylist(playlistId: number, songName: string): Promise<{ index: number; found: boolean; songId?: number }> {
-    if (!this.indexReady || !songName) {
+    const isLibrary = isAllSongsPlaylist(playlistId);
+    if ((!isLibrary && !this.indexReady) || !songName) {
       return { index: 0, found: false };
     }
 
     // 同 findSongByName：位置信息只能靠这份缓存，没到位就等一等（#62）。
-    const cacheReady = await this.waitForPlaylistCache();
+    const cacheReady = isLibrary || await this.waitForPlaylistCache();
 
-    const songs = this.playlistSongsCache.get(playlistId) ?? [];
+    const songs = isLibrary ? await loadAllSongs() : this.playlistSongsCache.get(playlistId) ?? [];
     if (songs.length === 0) {
       // 「歌单真的空」与「缓存还没加载到这个歌单」表现相同，但后者是个 bug 现场，要能区分。
-      if (!cacheReady || !this.playlistCacheLoadedIds.has(playlistId)) {
+      if (!isLibrary && (!cacheReady || !this.playlistCacheLoadedIds.has(playlistId))) {
         songloft.log.warn(`[IndexingManager] findSongInPlaylist: 歌单 ${playlistId} 的歌曲缓存未就绪，无法定位「${songName}」，将从第 0 首开始`);
       }
       return { index: 0, found: false };
@@ -963,6 +1169,7 @@ export class IndexingManager {
       candidates,
       c => c.title,
       1,
+      normalizeForMatch,
     );
 
     if (matched.length > 0) {
@@ -976,6 +1183,10 @@ export class IndexingManager {
    * 按歌曲 ID 在指定歌单中查找索引位置
    */
   async findSongIndexInPlaylistById(playlistId: number, songId: number): Promise<{ index: number; found: boolean }> {
+    if (isAllSongsPlaylist(playlistId)) {
+      const index = (await loadAllSongs()).findIndex(song => song.id === songId);
+      return { index: Math.max(0, index), found: index >= 0 };
+    }
     if (!this.indexReady || !songId) {
       return { index: 0, found: false };
     }
@@ -990,14 +1201,134 @@ export class IndexingManager {
     return { index: 0, found: false };
   }
 
+  private preferredVoicePosition(entries: Iterable<VoiceIndexEntry>): PlaylistPosition | undefined {
+    let best: PlaylistPosition | undefined;
+    for (const entry of entries) {
+      for (const [playlistId, songIndex] of entry.positions ?? []) {
+        const info = this.playlistOrder.get(playlistId);
+        if (!info || (best && (info.order > best.order ||
+          (info.order === best.order && songIndex >= best.songIndex)))) continue;
+        best = { ...info, songIndex };
+      }
+    }
+    return best;
+  }
+
+  private voiceLocation(position: PlaylistPosition, track: Pick<VoiceTrack, 'id' | 'title' | 'artist'>): SongLocation {
+    return {
+      songId: track.id, songTitle: track.title, artist: track.artist,
+      playlistId: position.playlist.id, playlistName: position.playlist.name, songIndex: position.songIndex,
+    };
+  }
+
+  private rankVoiceSongs(
+    query: ReturnType<typeof prepareVoiceQuery>, threshold: number, deadline: number, exact: boolean,
+  ): VoiceMatch | null | undefined {
+    let best: VoiceMatch | null = null;
+    let visited = 0;
+    for (const fromLibrary of [true, false]) {
+      const index = fromLibrary ? this.voiceLibrary : this.voicePlaylists;
+      const entries = exact ? index.findExact(query.exactKeys) : index.entries;
+      for (const entry of entries) {
+        if ((visited++ & 127) === 0 && Date.now() >= deadline) return undefined;
+        // Both catalogs can contain the same song. Score different metadata only when a snapshot actually differs.
+        if (!fromLibrary && this.voiceLibrary.hasEquivalent(entry)) continue;
+        const score = query.score(entry.title, entry.artist, Math.max(threshold, best?.score ?? 0));
+        if (score <= 0 || score < threshold || (best && score < best.score) || (exact && score < 100)) continue;
+        const variants = fromLibrary ? this.voicePlaylists.forSong(entry.track.id) : [entry];
+        const position = this.preferredVoicePosition(variants);
+        const candidate = { entry, fromLibrary, score, position };
+        if (!best || this.prefersVoiceMatch(candidate, best)) best = candidate;
+      }
+    }
+    return best;
+  }
+
+  private prefersVoiceMatch(candidate: VoiceMatch, best: VoiceMatch): boolean {
+    if (candidate.score !== best.score) return candidate.score > best.score;
+    if (candidate.fromLibrary !== best.fromLibrary) return candidate.fromLibrary;
+    if (!!candidate.position !== !!best.position) return !!candidate.position;
+    if (candidate.fromLibrary) return candidate.entry.order < best.entry.order;
+    return !!candidate.position && !!best.position && (
+      candidate.position.order < best.position.order ||
+      (candidate.position.order === best.position.order && candidate.position.songIndex < best.position.songIndex)
+    );
+  }
+
+  private async findVoiceMatch(
+    songName: string, threshold: number, deadline: number,
+  ): Promise<VoiceMatch | null | undefined> {
+    if (!this.indexReady || !songName) return null;
+    await this.waitForPlaylistCache(Math.min(PLAYLIST_CACHE_WAIT_MS, Math.max(0, deadline - Date.now())));
+    if (Date.now() >= deadline) return undefined;
+    const query = prepareVoiceQuery(songName);
+    if (!query.exactKeys.size) return null;
+    const exact = this.rankVoiceSongs(query, threshold, deadline, true);
+    return exact === null ? this.rankVoiceSongs(query, threshold, deadline, false) : exact;
+  }
+
+  /** Resolve the song and its queue from the same ranked search. */
+  async findVoiceSong(
+    songName: string, threshold: number, deadline = Date.now() + VOICE_SEARCH_BUDGET_MS,
+  ): Promise<VoiceSongResult | null> {
+    if (!songName.trim()) return null;
+    const match = await this.findVoiceMatch(songName, threshold, deadline);
+    if (match === undefined) {
+      songloft.log.warn('[IndexingManager] Local voice search exceeded its time budget');
+      return null;
+    }
+    if (match?.position) {
+      return { source: 'local_index', loc: this.voiceLocation(match.position, match.entry.track), matchScore: match.score };
+    }
+    if (match) {
+      const song = await withinDeadline(this.getPlayableSong(match.entry.track.id), deadline);
+      if (song && Date.now() < deadline) {
+        const title = normalizeForMatch(song.title);
+        const artist = normalizeForMatch(song.artist);
+        const score = title === match.entry.track.titleLower && artist === match.entry.track.artistLower
+          ? match.score
+          : prepareVoiceQuery(songName).score(prepareVoiceField(title), prepareVoiceField(artist, [song.artist]), threshold);
+        if (score > 0 && score >= threshold) return { source: 'remote_song', song, matchScore: score };
+      }
+    }
+    if (Date.now() >= deadline) return null;
+
+    // Consult the live library for recent additions without rebuilding every playlist on a miss.
+    try {
+      const songs = await withinDeadline(songloft.songs.search(songName), deadline);
+      if (Date.now() >= deadline || !songs?.length) return null;
+      const query = prepareVoiceQuery(songName);
+      let best: VoiceSongResult | null = null;
+      for (const song of songs) {
+        if (!song.url) continue;
+        const title = prepareVoiceField(normalizeForMatch(song.title));
+        const artist = prepareVoiceField(normalizeForMatch(song.artist), [song.artist]);
+        const score = query.score(title, artist, Math.max(threshold, best?.matchScore ?? 0));
+        if (score <= 0 || score < threshold || (best && score <= best.matchScore)) continue;
+        const position = this.preferredVoicePosition(this.voicePlaylists.forSong(song.id));
+        best = position
+          ? { source: 'local_index', loc: this.voiceLocation(position, song), matchScore: score }
+          : { source: 'remote_song', song, matchScore: score };
+      }
+      return best;
+    } catch (e) {
+      songloft.log.warn('[IndexingManager] Failed to search the live library: ' + String(e));
+      return null;
+    }
+  }
+
   /**
    * 按歌曲名称模糊匹配，返回歌曲位置信息（歌单ID + 索引）
    * 参考 Go 版本: indexing/manager.go FindSongByName
    * @param songName - 歌曲名称关键词
    * @returns 匹配到的歌曲位置，未找到返回 null
    */
-  async findSongByName(songName: string): Promise<SongLocation | null> {
+  async findSongByName(songName: string, threshold?: number): Promise<SongLocation | null> {
     if (!this.indexReady || !songName) return null;
+    if (threshold !== undefined) {
+      const match = await this.findVoiceMatch(songName, threshold, Date.now() + VOICE_SEARCH_BUDGET_MS);
+      return match?.position ? this.voiceLocation(match.position, match.entry.track) : null;
+    }
 
     // 歌单位置只能靠 playlistSongsCache 回答；缓存没到位就等一等，否则会把「查不到位置」
     // 误判成「不在任何歌单」（#62）。闩锁翻转后这里是零成本。
@@ -1043,8 +1374,9 @@ export class IndexingManager {
           q,
           s.titleLower, s.artistLower, s.albumLower,
           s.titlePinyin, s.artistPinyin, s.albumPinyin,
+          s.artist,
         );
-        if (score >= MIN_MATCH_SCORE && score > bestDirectScore) {
+        if (score > 0 && score >= MIN_MATCH_SCORE && score > bestDirectScore) {
           bestDirectScore = score;
           bestDirectLoc = {
             songId: s.id,
@@ -1065,14 +1397,16 @@ export class IndexingManager {
       const loc = songLocationMap.get(matchedSongs[i].id);
       if (loc) {
         // 最佳全局匹配不在歌单但分数明显优于当前歌单匹配时，放弃歌单匹配，
-        // 让 findStandaloneSongByName 播放最佳匹配（songloft-org/songloft#412）
+        // 让独立歌曲路径播放最佳匹配（songloft-org/songloft#412）
         if (i > 0) {
           const bestScore = scoreSongTokens(q,
             matchedSongs[0].titleLower, matchedSongs[0].artistLower, matchedSongs[0].albumLower,
-            matchedSongs[0].titlePinyin, matchedSongs[0].artistPinyin, matchedSongs[0].albumPinyin);
+            matchedSongs[0].titlePinyin, matchedSongs[0].artistPinyin, matchedSongs[0].albumPinyin,
+            matchedSongs[0].artist);
           const thisScore = scoreSongTokens(q,
             matchedSongs[i].titleLower, matchedSongs[i].artistLower, matchedSongs[i].albumLower,
-            matchedSongs[i].titlePinyin, matchedSongs[i].artistPinyin, matchedSongs[i].albumPinyin);
+            matchedSongs[i].titlePinyin, matchedSongs[i].artistPinyin, matchedSongs[i].albumPinyin,
+            matchedSongs[i].artist);
           if (bestScore > thisScore + 5) {
             songloft.log.warn(
               `[IndexingManager] findSongByName: 最佳全局匹配 "${matchedSongs[0].title}" (score=${bestScore.toFixed(1)}) 不在歌单，` +
@@ -1092,8 +1426,9 @@ export class IndexingManager {
         q,
         bestGlobal.titleLower, bestGlobal.artistLower, bestGlobal.albumLower,
         bestGlobal.titlePinyin, bestGlobal.artistPinyin, bestGlobal.albumPinyin,
+        bestGlobal.artist,
       );
-      if (bestGlobalScore >= MIN_MATCH_SCORE) {
+      if (bestGlobalScore > 0 && bestGlobalScore >= MIN_MATCH_SCORE) {
         // 两种情形要分清：缓存覆盖不全时我们其实**不知道**这首歌在不在歌单里，
         // 只是拿不出更好的答案；日志必须说明白，否则下次排查又要从零猜（#62）。
         // 判据用「覆盖是否完整」而不是 cacheReady——闩锁只升不降，歌单集合变更后
@@ -1122,98 +1457,74 @@ export class IndexingManager {
     return bestDirectLoc;
   }
 
-  /**
-   * 按歌手名称模糊匹配，返回所有歌单中该歌手的歌曲位置列表。
-   * 跨歌单去重（同一首歌只返回一次），用于"播放歌手XX的歌"语音口令。
-   */
-  findSongsByArtist(artistName: string): ArtistSongLocation[] {
-    if (!artistName || !artistName.trim()) return [];
+  findArtistSongIds(artistName: string, exact = false): number[] {
+    const query = normalizeForMatch(artistName);
+    if (!query) return [];
 
-    const queryLower = normalizeForMatch(artistName);
-    if (!queryLower) return [];
-
-    const results: ArtistSongLocation[] = [];
-    const seen = new Set<number>();
-
-    for (const [plId, songs] of this.playlistSongsCache) {
-      for (const song of songs) {
-        if (seen.has(song.id)) continue;
-        const score = fuzzyScoreLower(queryLower, song.artistLower);
-        if (score >= 50) {
-          results.push({
-            songId: song.id,
-            playlistId: plId,
-            songTitle: song.title,
-            artist: song.artist,
-          });
-          seen.add(song.id);
-        }
+    // The old score >= 50 rule was equivalent to a non-empty substring match.
+    const ids = new Set<number>();
+    for (const index of [this.voiceLibrary, this.voicePlaylists]) {
+      const entries = exact ? index.findExactArtist(artistName) : index.entries;
+      for (const { track } of entries) {
+        if (exact || track.artistLower.includes(query)) ids.add(track.id);
       }
     }
-
-    return results;
+    return [...ids];
   }
 
-  /** 内存索引里的最佳匹配（含 MIN_MATCH_SCORE 阈值），未达标返回 null。 */
-  private bestIndexedMatch(songName: string): IndexedSong | null {
-    const matched = this.searchSong(songName);
-    if (matched.length === 0) return null;
-
-    const best = matched[0];
-    const bestScore = scoreSongTokens(
-      tokenizeQuery(songName),
-      best.titleLower, best.artistLower, best.albumLower,
-      best.titlePinyin, best.artistPinyin, best.albumPinyin,
+  async loadSongsByArtist(artistName: string, isCurrent: () => boolean = () => true, exact = false): Promise<LibrarySong[]> {
+    const query = normalizeForMatch(artistName);
+    return this.loadSongDetails(
+      this.findArtistSongIds(artistName, exact),
+      song => exact ? matchesArtistCredit(artistName, song.artist) : normalizeForMatch(song.artist).includes(query),
+      isCurrent,
     );
-    if (bestScore < MIN_MATCH_SCORE) {
-      songloft.log.info(`[IndexingManager] bestIndexedMatch: "${best.title}" by "${best.artist}" score=${bestScore.toFixed(1)} below threshold, skipping`);
+  }
+
+  private async getPlayableSong(id: number): Promise<LibrarySong | null> {
+    try {
+      const song = await songloft.songs.getById(id);
+      return song?.url ? song : null;
+    } catch (e) {
+      songloft.log.warn(`[IndexingManager] Failed to load song id=${id}: ${String(e)}`);
       return null;
     }
-    return best;
   }
 
-  /**
-   * 查找独立远程歌曲（不在任何歌单中）
-   * 当 findSongByName 找不到时回退调用。
-   *
-   * **先查内存索引，只有真 miss 才 refresh**：refresh 唯一的价值是「捡回索引还不知道的新歌」，
-   * 对已知歌曲纯属开销，而且每次都会扰动歌单缓存加载。旧实现无条件先 refresh，于是
-   * 「miss → refresh → 作废缓存加载 → 继续 miss」形成自维持回路
-   * （songloft-org/songloft-plugin-miot#62）。
-   *
-   * @returns 完整 Song（type/duration 供下游决定电台转码与自动切歌定时器），未找到返回 null
-   */
-  async findStandaloneSongByName(songName: string): Promise<any | null> {
-    if (!songName) return null;
+  private async loadSongDetails(
+    ids: number[], accept: (song: LibrarySong) => boolean, isCurrent: () => boolean,
+  ): Promise<LibrarySong[]> {
+    const songs: Array<LibrarySong | undefined> = new Array(ids.length);
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(4, ids.length) }, async () => {
+        while (next < ids.length && isCurrent()) {
+          const index = next++;
+          const song = await this.getPlayableSong(ids[index]);
+          if (isCurrent() && song && accept(song)) songs[index] = song;
+        }
+      }),
+    );
+    return isCurrent() ? songs.filter((song): song is LibrarySong => song !== undefined) : [];
+  }
 
-    let best = this.bestIndexedMatch(songName);
-
-    // 内存索引确实没有这首歌，才值得为「刚被外部搜索导入、索引还没见过」重建（仍带冷却）。
-    if (!best) {
-      const now = Date.now();
-      if (!this.isRefreshing && now - this.lastStandaloneRefreshTime >= STANDALONE_REFRESH_COOLDOWN_MS) {
-        this.lastStandaloneRefreshTime = now;
-        songloft.log.warn(`[IndexingManager] findStandaloneSongByName: 内存索引未命中「${songName}」，触发全量刷新`);
-        await this.refresh();
-        best = this.bestIndexedMatch(songName);
-      } else {
-        const remainingMs = Math.max(0, STANDALONE_REFRESH_COOLDOWN_MS - (now - this.lastStandaloneRefreshTime));
-        songloft.log.info(`[IndexingManager] findStandaloneSongByName: skip refresh (refreshing=${this.isRefreshing}, cooldown=${remainingMs}ms)`);
-      }
-    }
-    if (!best) return null;
-
-    // 通过 ID 获取完整歌曲信息（含 url / type / duration）
-    try {
-      const fullSong = await songloft.songs.getById(best.id);
-      if (fullSong && fullSong.url) {
-        songloft.log.warn(`[IndexingManager] 独立歌曲路径命中: "${fullSong.title}" - ${fullSong.artist} id=${fullSong.id} type=${(fullSong as any).type} duration=${(fullSong as any).duration}`);
-        return fullSong;
-      }
-    } catch (e) {
-      songloft.log.warn('[IndexingManager] Failed to get standalone song by id: ' + String(e));
-    }
-    return null;
+  /** 自动续播按完整歌手名或对应的双语署名匹配，不依赖歌曲是否已加入歌单。 */
+  async loadLibrarySongsByArtist(artistName: string, isCurrent: () => boolean = () => true): Promise<LibrarySong[]> {
+    // 通用搜索会剥掉顿号等标点，组队时要保留署名分隔符，避免把「Eric、周兴哲」当成一个人。
+    const separators = /[,，、;；]/g;
+    const creditKey = (artist: string, normalized?: string) => {
+      const credit = (artist || '').replace(separators, '/');
+      return credit === artist && normalized !== undefined ? normalized : normalizeForMatch(credit);
+    };
+    const artistKey = creditKey(artistName);
+    if (!artistKey || !isCurrent()) return [];
+    const bareArtist = bilingualArtistChineseName(artistName);
+    const matches = (artist: string, normalized?: string) => {
+      const key = creditKey(artist, normalized);
+      return key === artistKey || (bareArtist ? key === bareArtist : bilingualArtistChineseName(artist) === artistKey);
+    };
+    const ids = [...new Set(this.songs.filter((song) => matches(song.artist, song.artistLower)).map((song) => song.id))];
+    return this.loadSongDetails(ids, song => song.type !== 'radio' && matches(song.artist), isCurrent);
   }
 
   /**
@@ -1222,7 +1533,7 @@ export class IndexingManager {
    * 外部搜索导入的是一首独立远程歌曲，只影响歌曲索引本身（以及可选的单个目标歌单），
    * 无需为它重建全部歌单缓存（原先每导入一首触发一次全量 refresh，会逐首重拉所有歌单）。
    *
-   * - 按 id upsert 进 this.songs，使 searchSong / findStandaloneSongByName 后续可本地命中；
+   * - 按 id upsert 进 this.songs，使搜索和语音点播后续可本地命中；
    * - 仅当 playlistId 指定且该歌单缓存已加载时，把这一首追加进该歌单缓存并把 songCount +1；
    *   歌单缓存尚未加载则跳过（后台加载会从服务端拉到已追加的完整列表）。
    */
@@ -1249,20 +1560,20 @@ export class IndexingManager {
 
     const existingIdx = this.songs.findIndex(s => s.id === song.id);
     if (existingIdx >= 0) {
+      const previous = this.voiceLibrary.find(this.songs[existingIdx]);
+      if (previous) this.voiceLibrary.delete(previous);
       this.songs[existingIdx] = entry;
+      this.voiceLibrary.add(entry, existingIdx);
     } else {
+      this.voiceLibrary.add(entry, this.songs.length);
       this.songs.push(entry);
     }
 
     if (playlistId !== undefined && playlistId !== null && !Number.isNaN(playlistId)) {
       const cached = this.playlistSongsCache.get(playlistId);
       if (cached && !cached.some(s => s.id === song.id)) {
-        cached.push({
-          id: song.id,
-          title, artist, album,
-          titleLower, artistLower, albumLower,
-          titlePinyin, artistPinyin, albumPinyin,
-        });
+        this.addPlaylistPosition(playlistId, entry, cached.length);
+        cached.push(entry);
         const pl = this.playlists.find(p => p.id === playlistId);
         if (pl) pl.songCount += 1;
       }

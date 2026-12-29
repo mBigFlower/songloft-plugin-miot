@@ -8,11 +8,38 @@ import { AccountManager } from '../account/manager';
 import { ConfigManager } from '../config/manager';
 import { MinaAuth } from '../mina/auth';
 import { MinaHTTPClient } from '../mina/client';
-import type { PlayMetadata } from '../mina/client';
+import type { PlayMetadata, StatusQueryOptions } from '../mina/client';
 import { getTTSCommand, XIAOMI_IO_SID, LoginState } from '../mina/constants';
-import type { DeviceConfig, MinaDevice } from '../types';
+import type { DeviceConfig, DeviceTargetRef, MinaDevice } from '../types';
 
 // ===== 导出类型 =====
+
+export interface InterruptResult {
+  status: 'accepted' | 'failed' | 'cancelled';
+  /** 停止应答成功或经新状态回读确认的轮数，不代表音箱已静音。 */
+  stop_rounds: number;
+}
+
+interface PreparedPlayback {
+  play: () => Promise<boolean>;
+  reserve: () => { ready: Promise<void>; release: () => void };
+}
+
+/** 两轮停止之间的间隔，只需覆盖固件转入媒体播放所需的落定时间。 */
+const INTERRUPT_SETTLE_DELAY_MS = 600;
+
+function encodePlaybackQueryForSpeaker(url: string, serverHost?: string): string {
+  const base = serverHost?.trim().replace(/\/$/, '');
+  if (!base || !url.startsWith(base + '/')) return url;
+
+  const playbackPath = url.slice(base.length);
+  // The host restores space-delimited options from a leading access_token.
+  // Only adapt Songloft playback paths with options that round-trip without escaping.
+  const playbackQuery = /^\/api\/v1\/songs\/\d+\/play(?:\.(?:flv|m3u8|mp3))?\?access_token=[\w.-]+(?:&(?:format|quality|normalize|radio_transcode|seek|speed|media|track|hls)=[\w.-]+)+$/;
+  if (!playbackQuery.test(playbackPath)) return url;
+
+  return base + playbackPath.replace(/&/g, '%20');
+}
 
 /** 设备信息（合并了API数据和本地配置） */
 export interface DeviceInfo {
@@ -43,6 +70,30 @@ export class MinaService {
   private deviceModelCache: Map<string, string>;
   /** 缓存设备ID → MIoT DID（MiIO RPC 使用） */
   private deviceMiotDIDCache: Map<string, string>;
+  private interruptions = new Map<string, object>();
+  /**
+   * 待消费的曲目元数据队列（按设备）。
+   * 外部插件（如洛雪音源）的主投送走自己的后端，只能下发 /mina/play-url 的三字段，
+   * 设备于是拿到 default_cover_id 这个占位曲库 ID，触屏永远显示占位曲目、永远没有歌词。
+   * 前端可以在每次起投前先把「歌名/歌手」登记到这里，play-url 到来时补上，
+   * 于是 preparePlayURL 走 searchAudioId() 匹配真实 audioID。
+   */
+  private pendingPlayMeta = new Map<string, Array<{ title: string; artist: string; expires: number }>>();
+  private static readonly PLAY_META_TTL_MS = 20000;
+  /** 最近一次被消费的元数据：同一次起投的重试（play-url 重发）沿用它，避免错配到下一首。 */
+  private lastPlayMeta = new Map<string, { meta: PlayMetadata; at: number }>();
+  private static readonly PLAY_META_MAX = 4;
+  private onControl?: (account: string, device: string) => void;
+  setOnControl(callback: (account: string, device: string) => void): void { this.onControl = callback; }
+  notifyControl(account: string, device: string): void { this.onControl?.(account, device); }
+
+  async stopForInteraction(account: string, device: string, current: () => boolean): Promise<'stopped' | 'failed' | 'cancelled'> {
+    if (!current()) return 'cancelled';
+    this.interruptions.delete(this.playbackKey(account, device));
+    const client = this.getClient(account);
+    if (!client) return 'failed';
+    return client.playerStopGuarded(device, current);
+  }
 
   constructor(accountManager: AccountManager, configManager: ConfigManager) {
     this.accountManager = accountManager;
@@ -103,46 +154,171 @@ export class MinaService {
 
   // ===== 播放控制 =====
 
+  /** 登记一条待消费的曲目元数据；返回队列长度（0 表示被忽略）。 */
+  pushPlayMeta(accountId: string, deviceId: string, meta: { title?: string; artist?: string }): number {
+    const title = String(meta?.title || '').trim();
+    if (!title) return 0;
+    const key = this.playbackKey(accountId, deviceId);
+    const list = (this.pendingPlayMeta.get(key) || []).filter(i => i.expires > Date.now());
+    list.push({
+      title,
+      artist: String(meta?.artist || '').trim(),
+      expires: Date.now() + MinaService.PLAY_META_TTL_MS,
+    });
+    while (list.length > MinaService.PLAY_META_MAX) list.shift();
+    this.pendingPlayMeta.set(key, list);
+    return list.length;
+  }
+
+  /** 取走一条未过期的曲目元数据；没有则返回 undefined（调用方回退旧行为）。 */
+  private takePlayMeta(accountId: string, deviceId: string): PlayMetadata | undefined {
+    const key = this.playbackKey(accountId, deviceId);
+    const list = (this.pendingPlayMeta.get(key) || []).filter(i => i.expires > Date.now());
+    const item = list.shift();
+    if (list.length) this.pendingPlayMeta.set(key, list);
+    else this.pendingPlayMeta.delete(key);
+    if (item) {
+      const meta = { title: item.title, artist: item.artist };
+      this.lastPlayMeta.set(key, { meta, at: Date.now() });
+      return meta;
+    }
+    // 队列空：同一次起投的重试（play-url 被重发）沿用 5s 内刚消费过的那条，
+    // 超过 5s 一律返回 undefined，宁可回退占位也不把上一首的元数据套到新歌上。
+    const last = this.lastPlayMeta.get(key);
+    if (last && Date.now() - last.at < 5000) return last.meta;
+    this.lastPlayMeta.delete(key);
+    return undefined;
+  }
+
+  private playbackKey(accountId: string, deviceId: string): string {
+    return JSON.stringify([accountId, deviceId]);
+  }
+
+  private cancelInterrupt(accountId: string, deviceId: string, current?: () => boolean): void {
+    if (!current) this.onControl?.(accountId, deviceId);
+    this.interruptions.delete(this.playbackKey(accountId, deviceId));
+  }
+
+  /** 两轮停止覆盖回答转入媒体播放的情况；新操作取消尚未发送的指令（#118）。 */
+  async interruptAnswer(accountId: string, deviceId: string, current?: () => boolean): Promise<InterruptResult> {
+    if (!current) this.onControl?.(accountId, deviceId);
+    if (current?.() === false) return { status: 'cancelled', stop_rounds: 0 };
+    const key = this.playbackKey(accountId, deviceId);
+    const ticket = {};
+    this.interruptions.set(key, ticket);
+    let stopRounds = 0;
+    try {
+      const client = this.getClient(accountId);
+      const isCurrent = () => this.interruptions.get(key) === ticket && this.getClient(accountId) === client && current?.() !== false;
+      if (!client) return { status: 'failed', stop_rounds: 0 };
+      for (let round = 0; round < 2; round++) {
+        // 第二轮覆盖"原回答结束后自动转入媒体播放"，照旧无条件发送——状态回读可能
+        // 误报 idle（songloft-org/songloft#449），不能用它换掉这轮保护。但 2s 对 AI
+        // 问答是纯延迟，缩到固件落定所需的时间即可（#119）。
+        if (round > 0) await new Promise(resolve => setTimeout(resolve, INTERRUPT_SETTLE_DELAY_MS));
+        const result = await client.playerStopGuarded(deviceId, isCurrent, true);
+        songloft.log.info(`[MinaService] interrupt device=${deviceId} round=${round + 1} result=${result}`);
+        if (result !== 'stopped') return { status: result === 'cancelled' ? 'cancelled' : 'failed', stop_rounds: stopRounds };
+        stopRounds++;
+      }
+      return { status: 'accepted', stop_rounds: stopRounds };
+    } catch (e) {
+      songloft.log.error('[MinaService] interruptAnswer failed: ' + String(e));
+      return { status: this.interruptions.get(key) === ticket ? 'failed' : 'cancelled', stop_rounds: stopRounds };
+    } finally {
+      if (this.interruptions.get(key) === ticket) this.interruptions.delete(key);
+    }
+  }
+
   /**
    * 播放指定URL
-   * 先暂停当前播放（防止声音叠加），再根据设备型号选择播放接口
+   * 根据实际播放接口准备后下发；Music API 使用 REPLACE_ALL，直链保留预停。
    */
-  async playURL(accountId: string, deviceId: string, url: string, song?: string | PlayMetadata): Promise<boolean> {
+  async playURL(accountId: string, deviceId: string, url: string, song?: string | PlayMetadata, current?: () => boolean): Promise<boolean> {
+    const play = await this.preparePlayURL(accountId, deviceId, url, song, current);
+    return play ? play.play() : false;
+  }
+
+  /** 分组先并发准备型号、歌词与必要的预停，再统一下发；返回值与成员顺序一致。 */
+  async playURLs(targets: DeviceTargetRef[], url: string, song?: string | PlayMetadata, current?: () => boolean): Promise<boolean[]> {
+    // 分组时主设备登记的元数据同步给其余成员，避免只有一台显示正确曲目。
+    let resolved = song;
+    if (!resolved && targets.length) {
+      const lead = this.takePlayMeta(targets[0].account_id, targets[0].device_id);
+      if (lead) {
+        resolved = lead;
+        for (const t of targets.slice(1)) this.pushPlayMeta(t.account_id, t.device_id, lead);
+      }
+    }
+    // 同一设备只能占位一次，否则第二个占位会等待第一个释放，形成死锁。
+    const keys = targets.map(t => this.playbackKey(t.account_id, t.device_id));
+    const members = new Map(keys.map((key, index) => [key, targets[index]]));
+    const prepared = await Promise.all(Array.from(members.values(), t => this.preparePlayURL(t.account_id, t.device_id, url, resolved, current)));
+    const reservations = prepared.flatMap(play => play ? [play.reserve()] : []);
+    let pending: Promise<boolean>[];
+    try {
+      await Promise.all(reservations.map(r => r.ready));
+      // 下发函数在第一次 await 前就把首条播放指令入队；必须先全部入队，再释放占位。
+      pending = prepared.map(play => play ? play.play() : Promise.resolve(false));
+    } finally {
+      for (const r of reservations) r.release();
+    }
+    const results = await Promise.all(pending);
+    const byMember = new Map(Array.from(members.keys(), (key, index) => [key, results[index]]));
+    return keys.map(key => byMember.get(key) === true);
+  }
+
+  private async preparePlayURL(accountId: string, deviceId: string, url: string, song?: string | PlayMetadata, current?: () => boolean): Promise<PreparedPlayback | null> {
+    if (current?.() === false) return null;
+    this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn('[MinaService] playURL: no client for account: ' + accountId);
-      return false;
+      return null;
     }
-
+    const isCurrent = () => this.getClient(accountId) === client && current?.() !== false;
     try {
-      // 播放前先暂停当前播放，防止小爱音箱出现两个声音叠加
-      await client.playerPause(deviceId);
+      const [{ hardware }, config] = await Promise.all([
+        this.getDeviceIdentity(client, deviceId),
+        this.configManager.getConfig(),
+      ]);
+      if (!isCurrent()) return null;
+      const playbackURL = encodePlaybackQueryForSpeaker(url, config.server_host);
+      if (playbackURL !== url) {
+        songloft.log.info('[MinaService] Encoded Songloft playback query separators for device=' + deviceId);
+      }
+      // 调用方没带元数据时，消费前端登记的那一条（外部插件直推的场景）。
+      const meta = song || this.takePlayMeta(accountId, deviceId);
+      const play = await client.preparePlayByUrl(deviceId, playbackURL, hardware, config.music_api_model_disabled || [],
+        !!config.indicator_light_enabled, config.default_cover_id,
+        typeof meta === 'string'
+          ? { enabled: !!config.touchscreen_lyrics_enabled, songName: meta || '' }
+          : { enabled: !!config.touchscreen_lyrics_enabled, metadata: meta }, isCurrent);
+      if (!isCurrent()) return null;
+      return {
+        reserve: () => client.reservePlaybackQueue(deviceId),
+        play: async () => {
+          if (!isCurrent()) return false;
+          try {
+            return await play();
+          } catch (e) {
+            songloft.log.error('[MinaService] playURL failed: ' + String(e));
+            return false;
+          }
+        }
+      };
     } catch (e) {
-      songloft.log.warn('[MinaService] Pre-pause before play failed, continuing: ' + String(e));
-    }
-
-    try {
-      // 获取设备硬件型号用于选择播放接口
-      const { hardware } = await this.getDeviceIdentity(client, deviceId);
-      const config = await this.configManager.getConfig();
-      const disabledModels = config.music_api_model_disabled || [];
-      const keepLight = !!config.indicator_light_enabled;
-      const customAudioId = config.default_cover_id;
-      const lyricsEnabled = !!config.touchscreen_lyrics_enabled;
-      return await client.playByUrl(deviceId, url, hardware, disabledModels, keepLight, customAudioId,
-        typeof song === 'string'
-          ? { enabled: lyricsEnabled, songName: song || '' }
-          : { enabled: lyricsEnabled, metadata: song });
-    } catch (e) {
-      songloft.log.error('[MinaService] playURL failed: ' + String(e));
-      return false;
+      songloft.log.error('[MinaService] playURL preparation failed: ' + String(e));
+      return null;
     }
   }
 
   /**
    * 停止播放
    */
-  async stopPlay(accountId: string, deviceId: string): Promise<boolean> {
+  async stopPlay(accountId: string, deviceId: string, current?: () => boolean): Promise<boolean> {
+    if (current?.() === false) return false;
+    this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn('[MinaService] stopPlay: no client for account: ' + accountId);
@@ -150,7 +326,7 @@ export class MinaService {
     }
 
     try {
-      return await client.playerStop(deviceId);
+      return await client.playerStop(deviceId, current);
     } catch (e) {
       songloft.log.error('[MinaService] stopPlay failed: ' + String(e));
       return false;
@@ -160,7 +336,9 @@ export class MinaService {
   /**
    * 暂停播放
    */
-  async pausePlay(accountId: string, deviceId: string): Promise<boolean> {
+  async pausePlay(accountId: string, deviceId: string, current?: () => boolean): Promise<boolean> {
+    if (current?.() === false) return false;
+    this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn('[MinaService] pausePlay: no client for account: ' + accountId);
@@ -168,7 +346,7 @@ export class MinaService {
     }
 
     try {
-      return await client.playerPause(deviceId);
+      return await client.playerPause(deviceId, current);
     } catch (e) {
       songloft.log.error('[MinaService] pausePlay failed: ' + String(e));
       return false;
@@ -179,7 +357,9 @@ export class MinaService {
    * 暂停播放并核验是否真的生效（详见 MinaClient.playerPauseVerified）。
    * 返回 'stopped' 表示该设备忽略了 pause、已升级为 stop，调用方需知晓无法原位续播。
    */
-  async pausePlayVerified(accountId: string, deviceId: string): Promise<'paused' | 'stopped' | 'failed'> {
+  async pausePlayVerified(accountId: string, deviceId: string, current?: () => boolean): Promise<'paused' | 'stopped' | 'failed'> {
+    if (current?.() === false) return 'failed';
+    this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn('[MinaService] pausePlayVerified: no client for account: ' + accountId);
@@ -187,7 +367,7 @@ export class MinaService {
     }
 
     try {
-      return await client.playerPauseVerified(deviceId);
+      return await client.playerPauseVerified(deviceId, current);
     } catch (e) {
       songloft.log.error('[MinaService] pausePlayVerified failed: ' + String(e));
       return 'failed';
@@ -197,7 +377,9 @@ export class MinaService {
   /**
    * 恢复播放
    */
-  async resumePlay(accountId: string, deviceId: string): Promise<boolean> {
+  async resumePlay(accountId: string, deviceId: string, current?: () => boolean): Promise<boolean> {
+    if (current?.() === false) return false;
+    this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn('[MinaService] resumePlay: no client for account: ' + accountId);
@@ -205,7 +387,7 @@ export class MinaService {
     }
 
     try {
-      return await client.playerResume(deviceId);
+      return await client.playerResume(deviceId, current);
     } catch (e) {
       songloft.log.error('[MinaService] resumePlay failed: ' + String(e));
       return false;
@@ -286,9 +468,11 @@ export class MinaService {
   // ===== TTS =====
 
   /**
-   * TTS语音播报
+   * TTS语音播报；null 表示下发结果未确认，不能自动重发。
    */
-  async textToSpeech(accountId: string, deviceId: string, text: string): Promise<boolean> {
+  async textToSpeech(accountId: string, deviceId: string, text: string, current?: () => boolean): Promise<boolean | null> {
+    if (current?.() === false) return false;
+    this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn(`[MinaService] textToSpeech: no client account=${accountId} device=${deviceId} text_length=${text.length}`);
@@ -303,7 +487,8 @@ export class MinaService {
       }
 
       songloft.log.info(`[MinaService] textToSpeech start account=${accountId} device=${deviceId} hardware=${identity.hardware || ''} miot_did=${identity.miotDID || ''} tts_command=${ttsCommand || ''} text_length=${text.length}`);
-      const ok = await client.textToSpeech(deviceId, text, identity);
+      if (current?.() === false) return false;
+      const ok = await client.textToSpeech(deviceId, text, { ...identity, isCurrent: current });
       songloft.log.info(`[MinaService] textToSpeech done account=${accountId} device=${deviceId} ok=${ok}`);
       return ok;
     } catch (e) {
@@ -359,7 +544,7 @@ export class MinaService {
    * 获取设备播放状态
    * @returns 播放状态对象，失败返回 null
    */
-  async getPlayerStatus(accountId: string, deviceId: string): Promise<any> {
+  async getPlayerStatus(accountId: string, deviceId: string, options: StatusQueryOptions = {}): Promise<any> {
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn('[MinaService] getPlayerStatus: no client for account: ' + accountId);
@@ -367,7 +552,7 @@ export class MinaService {
     }
 
     try {
-      return await client.getPlayerStatus(deviceId);
+      return await client.getPlayerStatus(deviceId, options);
     } catch (e) {
       songloft.log.error('[MinaService] getPlayerStatus failed: ' + String(e));
       return null;
@@ -383,29 +568,38 @@ export class MinaService {
    * （speed=1 时退化为只加 seekOffset）。设备不上报 play_song_detail 时 position 退化为 0
    * （此时别拿它当「真在开头」用）。
    *
+   * hasPosition 表示设备实际返回了有效进度；缺失时 position 仍为 0 以兼容旧调用方，
+   * 但循环/停滞探测必须检查 hasPosition，不能把兜底的 0 当作设备真的回零。
    * duration 是设备当前媒体的**流长**（秒，0 = 未上报），用于判断音箱在放的到底是不是
    * 我们推的那条流：status=1 只说明音箱在响，小爱接管播它自己的内容时同样是 1
    * （见 PlaylistManager.matchDeviceStream，songloft-org/songloft-plugin-miot#96）。
    */
-  async getPlayState(accountId: string, deviceId: string): Promise<{ status: number; position: number; duration: number }> {
-    const raw = await this.getPlayerStatus(accountId, deviceId);
+  async getPlayState(accountId: string, deviceId: string, options: StatusQueryOptions = {}): Promise<{ status: number; position: number; duration: number; hasPosition: boolean; sampledAt?: number; }> {
+    const raw = await this.getPlayerStatus(accountId, deviceId, options);
     let status = -1;
     let position = 0;
     let duration = 0;
+    let hasPosition = false;
     const info = (raw?.data as any)?.info;
     if (typeof info === 'string') {
       try {
         const parsed = JSON.parse(info);
         if (typeof parsed.status === 'number') status = parsed.status;
-        if (parsed.play_song_detail && typeof parsed.play_song_detail.position === 'number') {
-          position = Math.floor(parsed.play_song_detail.position / 1000);
+        if (parsed.play_song_detail && typeof parsed.play_song_detail.position === 'number'
+          && Number.isFinite(parsed.play_song_detail.position) && parsed.play_song_detail.position >= 0) {
+          position = parsed.play_song_detail.position / 1000;
+          hasPosition = true;
         }
-        if (parsed.play_song_detail && typeof parsed.play_song_detail.duration === 'number') {
-          duration = Math.floor(parsed.play_song_detail.duration / 1000);
+        if (parsed.play_song_detail && typeof parsed.play_song_detail.duration === 'number'
+          && Number.isFinite(parsed.play_song_detail.duration) && parsed.play_song_detail.duration > 0) {
+          duration = parsed.play_song_detail.duration / 1000;
         }
-      } catch {}
+      } catch { }
     }
-    return { status, position, duration };
+    return {
+      status, position, duration, hasPosition,
+      ...(typeof raw?.sampledAt === 'number' ? { sampledAt: raw.sampledAt } : {})
+    };
   }
 
   // ===== 内部辅助方法 =====
@@ -547,7 +741,7 @@ export class MinaService {
         hardware: apiDev.hardware || '',
         alias: apiDev.alias || '',
         presence: apiDev.presence || 'offline',
-        managed: local?.managed ?? false,
+        managed: local?.managed ?? true,
         volume: local?.volume ?? 0,
         play_mode: local?.play_mode ?? 'order',
         playlist_id: local?.playlist_id ?? 0,

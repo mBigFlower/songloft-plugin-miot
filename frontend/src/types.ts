@@ -11,6 +11,7 @@ export interface AIConfig {
   enabled?: boolean;
   api_url?: string;
   api_key?: string;
+  custom_headers?: Record<string, string>;
   model?: string;
   timeout?: number;
 }
@@ -40,6 +41,7 @@ export interface MiotConfig {
   external_search_timeout: number;
   external_search_no_import: boolean;
   search_priority: 'parallel' | 'local_first' | 'external_first';
+  song_match_threshold: number;
   music_api_model_disabled: string[];
   music_api_model_defaults: string[];
   indicator_light_enabled: boolean;
@@ -51,8 +53,11 @@ export interface MiotConfig {
   play_announcement_delay: number;
   play_announcement_scope: string;
   smart_resume_timeout: number;
+  hourly_chime_resume_enabled: boolean;
   default_cover_id: string | number;
   touchscreen_lyrics_enabled: boolean;
+  lyric_font_size?: number;
+  lyric_line_spacing?: number;
   ai_config: AIConfig;
 }
 
@@ -122,9 +127,18 @@ export interface DeviceGroup {
   updated_at?: string;
 }
 
+export interface ProgressGroup {
+  id: string;
+  name: string;
+  members: DeviceMember[];
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface Playlist {
   id: number;
   name: string;
+  is_virtual?: boolean;
   song_count?: number;
   type?: string;
   sort_by?: string;
@@ -142,7 +156,7 @@ export interface Song {
   is_live?: boolean;
 }
 
-/** 某台设备在某个歌单上次播到哪一首（后端 GET /playlists/:id/progress） */
+/** 当前播放范围在某个歌单上次播到哪一首（后端 GET /playlists/:id/progress） */
 export interface PlaylistProgress {
   playlist_id: number;
   song_id: number;
@@ -177,6 +191,7 @@ export interface SleepTimerStatus {
 }
 
 export interface ConversationMessage {
+  routing_trace?: string[];
   id?: string;
   timestamp?: number | string;
   account_id?: string;
@@ -193,6 +208,12 @@ export interface Webhook {
   url: string;
 }
 
+export interface CustomVoiceAction {
+  type: string;
+  value?: string;
+  artist?: string;
+}
+
 export interface VoiceCommand {
   id?: string;
   type: string;
@@ -201,6 +222,10 @@ export interface VoiceCommand {
   param?: string;
   enabled?: boolean;
   keywords?: string[];
+  /** 自定义口令（type="custom"）的动作链 */
+  actions?: CustomVoiceAction[];
+  /** 自定义口令备注 */
+  note?: string;
 }
 
 export interface IndexStatus {
@@ -255,12 +280,12 @@ export interface ScheduledTask {
 }
 
 export interface ScheduleLog {
-  id?: string;
-  task_id?: string;
-  task_name?: string;
-  success?: boolean;
-  message?: string;
-  timestamp?: number | string;
+  task_id: string;
+  task_name: string;
+  action: string;
+  executed_at: string;
+  success: boolean;
+  message: string;
 }
 
 export interface LoginChallenge {

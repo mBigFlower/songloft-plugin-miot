@@ -1,3 +1,4 @@
+import type { VoiceDispatcher } from '../voicecmd/dispatcher';
 // MIoT 智能音箱插件 - 语音口令 Handler
 // 翻译自 Go 源码: plugins/songloft-plugin-xiaomi/handlers/voice_command_handler.go
 
@@ -8,7 +9,10 @@ import { ConfigManager } from '../config/manager';
 import type { ConversationMessage, DeviceConfig } from '../types';
 import { AIAnalyzer } from '../voicecmd/ai_analyzer';
 import { VoiceEngine } from '../voicecmd/engine';
+import { normalizeCustomVoiceCommands } from '../voicecmd/custom';
 import { aiModelsUrl, maskUrl } from '../utils/ai_url';
+import { requestAI } from '../utils/ai_request';
+import { aiRequestHeaders } from '../utils/ai_headers';
 
 /** 解析请求体（兼容 Uint8Array 和 string） */
 function parseBody(req: HTTPRequest): any {
@@ -94,6 +98,8 @@ interface ModelInfo {
 /**
  * 注册语音口令相关路由
  * GET  /voice-commands → 获取语音口令配置
+ * GET  /custom-commands → 获取自定义语音口令（一句口令触发动作链）
+ * POST /custom-commands → 保存自定义语音口令
  * GET  /voice-commands/models → 获取可用模型列表（同时校验 API 连通性）
  * POST /voice-commands → 设置语音口令配置
  * POST /voice-commands/ai-test → 测试 AI 口令分析
@@ -105,6 +111,7 @@ export function registerVoiceCommandHandlers(
   configManager: ConfigManager,
   accountManager: AccountManager,
   voiceEngine: VoiceEngine,
+  dispatcher?: VoiceDispatcher,
 ): void {
 
   // GET /voice-commands - 获取语音口令配置
@@ -115,6 +122,39 @@ export function registerVoiceCommandHandlers(
       return jsonResponse({
         success: true,
         data: { enabled: config.voice_command_enabled, commands },
+      });
+    } catch (e: any) {
+      return jsonResponse({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  // GET /custom-commands - 获取自定义语音口令（独立于内置 voice_commands 存储）
+  router.get('/custom-commands', async (req: HTTPRequest) => {
+    try {
+      const commands = await configManager.getCustomVoiceCommands();
+      return jsonResponse({ success: true, data: { commands } });
+    } catch (e: any) {
+      return jsonResponse({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  // POST /custom-commands - 保存自定义语音口令（整表覆盖，非法条目整批拒绝）
+  router.post('/custom-commands', async (req: HTTPRequest) => {
+    try {
+      const body = parseBody(req);
+      const normalized = normalizeCustomVoiceCommands(body?.commands);
+      if (!normalized.commands) {
+        return jsonResponse({ success: false, error: normalized.error || 'invalid commands' });
+      }
+      const commands = normalized.commands;
+      await configManager.saveCustomVoiceCommands(commands);
+      return jsonResponse({
+        success: true,
+        data: {
+          message: 'custom voice commands saved',
+          count: commands.length,
+          commands,
+        },
       });
     } catch (e: any) {
       return jsonResponse({ success: false, error: e.message || String(e) });
@@ -135,42 +175,28 @@ export function registerVoiceCommandHandlers(
       // 统一经 normalizeAiBaseUrl 归一：用户填 https://host 或 https://host/v1
       // 都得到「含 /v1 的 base」，避免拼出 .../v1/v1/models 这种重复前缀
       modelsUrl = aiModelsUrl(aiConfig.api_url);
-      songloft.log.info(`[VoiceCommands] Fetching models from ${maskUrl(modelsUrl)}`);
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error('模型列表获取超时')), (aiConfig.timeout || 6) * 1000);
-      });
-
-      const fetchPromise = fetch(modelsUrl, {
+      const models = await requestAI(modelsUrl, {
         method: 'GET',
-        headers: {
-          'Authorization': `Bearer ${aiConfig.api_key}`,
-          'Content-Type': 'application/json',
-        },
+        headers: aiRequestHeaders(aiConfig),
+      }, aiConfig.timeout, { kind: 'models' }, async (resp, requestId) => {
+        // QuickJS 无 Response 类，duck-type 检查关键属性
+        if (!resp || typeof resp.ok !== 'boolean' || typeof resp.status !== 'number') {
+          throw new Error('无效的响应对象');
+        }
+
+        if (!resp.ok) {
+          const body = await resp.text().catch(() => '');
+          throw new Error(`模型列表请求失败 (${resp.status}): ${body.slice(0, 200)}`);
+        }
+
+        const data: { object: string; data?: Array<{ id: string; object?: string; owned_by?: string }> } = await resp.json();
+        if (!Array.isArray(data.data)) {
+          throw new Error('响应格式错误：缺少 data 数组');
+        }
+
+        songloft.log.info(`[VoiceCommands] id=${requestId} model_count=${data.data.length}`);
+        return data.data.map((m: ModelInfo) => ({ id: m.id, ownedBy: m.owned_by || '' }));
       });
-
-      const resp = await Promise.race([fetchPromise, timeoutPromise]);
-
-      // QuickJS 无 Response 类，duck-type 检查关键属性
-      if (!resp || typeof resp.ok !== 'boolean' || typeof resp.status !== 'number') {
-        throw new Error('无效的响应对象');
-      }
-
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => '');
-        throw new Error(`模型列表请求失败 (${resp.status}): ${body.slice(0, 200)}`);
-      }
-
-      const data: { object: string; data?: Array<{ id: string; object?: string; owned_by?: string }> } = await resp.json();
-
-      if (!Array.isArray(data.data)) {
-        throw new Error('响应格式错误：缺少 data 数组');
-      }
-
-      const models = data.data.map((m: ModelInfo) => ({
-        id: m.id,
-        ownedBy: m.owned_by || '',
-      }));
 
       return jsonResponse({
         success: true,
@@ -234,7 +260,7 @@ export function registerVoiceCommandHandlers(
 
       // 测试时强制启用（忽略 saved enabled 状态）
       aiConfig.enabled = true;
-      const analyzer = new AIAnalyzer();
+      const analyzer = new AIAnalyzer(() => configManager.getVoiceCommands());
       const start = Date.now();
       //严格模式，失败则抛出异常
       const result = await analyzer.strictAnalyze(query, aiConfig);
@@ -300,7 +326,8 @@ export function registerVoiceCommandHandlers(
         },
       };
 
-      await voiceEngine.handleMessage(conversationMessage);
+      if (dispatcher) dispatcher.submit(conversationMessage);
+      else await voiceEngine.handleMessage(conversationMessage);
       return jsonResponse({
         success: true,
         data: {

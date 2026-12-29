@@ -7,12 +7,13 @@
 import { ConfigManager } from '../config/manager';
 import { AccountManager } from '../account/manager';
 import { MinaService } from '../service/service';
-import { PlaylistManagerMap, resolvePlaylistResumeStart } from '../player/manager';
+import { PlaylistManagerMap, parsePlayMode, resolvePlaylistResumeStart } from '../player/manager';
 import { IndexingManager } from '../indexing/manager';
 import type { IndexedPlaylist } from '../indexing/manager';
 import { ConversationMonitor } from '../conversation/monitor';
 import { GroupCoordinator } from '../group/coordinator';
-import type { ScheduledTask, TaskLog, TaskTarget, TaskParams, PlayMode, DeviceConfig } from '../types';
+import type { VoiceEngine } from '../voicecmd/engine';
+import type { ScheduledTask, TaskLog, TaskTarget, TaskParams, PlayMode } from '../types';
 
 /** 解析后的单个目标设备 */
 interface DeviceTarget {
@@ -33,6 +34,9 @@ export class TaskExecutor {
   private indexingManager: IndexingManager;
   private conversationMonitor: ConversationMonitor;
   private groupCoordinator?: GroupCoordinator;
+  // VoiceEngine 持有跨调用生命周期的 SleepTimer 注册表；定时播放的「播放时长限制」
+  // 复用它挂表，语音"取消定时"/"还剩多久停"能直接接管，无需另建一套。
+  private voiceEngine?: VoiceEngine;
 
   constructor(
     configManager: ConfigManager,
@@ -42,6 +46,7 @@ export class TaskExecutor {
     indexingManager: IndexingManager,
     conversationMonitor: ConversationMonitor,
     groupCoordinator?: GroupCoordinator,
+    voiceEngine?: VoiceEngine,
   ) {
     this.configManager = configManager;
     this.accountManager = accountManager;
@@ -50,6 +55,7 @@ export class TaskExecutor {
     this.indexingManager = indexingManager;
     this.conversationMonitor = conversationMonitor;
     this.groupCoordinator = groupCoordinator;
+    this.voiceEngine = voiceEngine;
   }
 
   /**
@@ -73,6 +79,11 @@ export class TaskExecutor {
       }];
     }
 
+    const playsPlaylist = task.action === 'play_playlist' || task.action === 'play_playlist_from';
+    const indexReady = playsPlaylist && (task.params?.playlist_name || task.params?.playlist_id)
+      ? this.indexingManager.waitForReady()
+      : undefined;
+
     const logs: TaskLog[] = [];
     // 去重：若多个目标设备同属一个组，处理首个目标时 GroupCoordinator 已 fan-out 给
     // 组内其他成员，后续再把这些成员作为独立目标处理会重复下发，故跳过已被带动的设备。
@@ -83,7 +94,7 @@ export class TaskExecutor {
         songloft.log.info(`[TaskExecutor] 跳过已被同组带动的目标设备 device=${target.deviceId}`);
         continue;
       }
-      const log = await this.executeOnDevice(task, target);
+      const log = await this.executeOnDevice(task, target, indexReady);
       logs.push(log);
       covered.add(key);
       // 仅当本设备执行成功（fan-out 确实发生过）才把同组其他成员标记为已覆盖；
@@ -202,11 +213,8 @@ export class TaskExecutor {
     };
 
     try {
-      const config = await this.configManager.getConfig();
       const enable = task.action === 'enable_monitor';
-
-      config.conversation_monitor_enabled = enable;
-      await this.configManager.saveConfig(config);
+      await this.configManager.updateConfig({ conversation_monitor_enabled: enable });
 
       if (enable) {
         this.conversationMonitor.stop();
@@ -229,7 +237,7 @@ export class TaskExecutor {
   /**
    * 在单个设备上执行任务
    */
-  private async executeOnDevice(task: ScheduledTask, target: DeviceTarget): Promise<TaskLog> {
+  private async executeOnDevice(task: ScheduledTask, target: DeviceTarget, indexReady?: Promise<boolean>): Promise<TaskLog> {
     const log: TaskLog = {
       task_id: task.id,
       task_name: task.name,
@@ -244,6 +252,9 @@ export class TaskExecutor {
     );
 
     try {
+      if (indexReady && !(await indexReady)) {
+        throw new Error('歌曲索引尚未就绪，请稍后重试');
+      }
       let message: string;
 
       switch (task.action) {
@@ -289,15 +300,11 @@ export class TaskExecutor {
    * - first  : 从第一首开始（默认，兼容旧任务）
    * - resume : 沿用设备持久化的 current_song_index（仅当上次播的就是同一歌单）
    * - random : 每次执行随机挑一首作为起点
-   * 播放模式：params.play_mode 指定则用它；为空表示「跟随上次」→ 用设备持久化模式；再兜底 order。
+   * 播放模式：params.play_mode 指定则用它；为空时由播放器按目标歌单的记录和标签决定。
    */
   private async executePlayPlaylist(target: DeviceTarget, params: TaskParams, withSong: boolean): Promise<string> {
     if (!params.playlist_name && !params.playlist_id) {
       throw new Error('未指定歌单名称');
-    }
-
-    if (!this.indexingManager.isIndexReady()) {
-      throw new Error('歌曲索引尚未就绪，请确保已刷新索引');
     }
 
     // 通过名称或 ID 查找歌单（前端选择器产出 playlist_id，语音口令产出 playlist_name）。
@@ -314,15 +321,11 @@ export class TaskExecutor {
 
     songloft.log.info(`[TaskExecutor] 匹配到歌单 name=${params.playlist_name || ''} id=${playlist.id} matched=${playlist.name}`);
 
-    // 读取设备持久化状态，供「从上次进度继续」和「跟随上次播放模式」使用
-    const devCfg = await this.getDeviceConfig(target);
-
-    // 确定播放模式：显式指定 > 跟随上次（设备持久化） > 兜底 order
-    const playMode: PlayMode = ((params.play_mode || devCfg?.play_mode || 'order') as PlayMode);
+    const playMode = parsePlayMode(params.play_mode);
 
     // 计算给定歌单 ID 下的起始位置（歌单 ID 失效重试时会用新 ID 再算一次）
     // songId：有明确目标歌曲时返回其 ID，供 playPlaylistFromSong 按 ID 精确定位（#420）。
-    const resolveStart = async (pid: number): Promise<{ startIndex: number; randomStart: boolean; songId?: number }> => {
+    const resolveStart = async (pid: number): Promise<{ startIndex: number; randomStart: boolean; songId?: number; positionSec?: number }> => {
       if (withSong) {
         // play_playlist_from：按 song_name 或 song_id 定位起始歌曲
         if (params.song_name) {
@@ -357,6 +360,7 @@ export class TaskExecutor {
               startIndex: resume.songIndex,
               randomStart: false,
               songId: resume.songId > 0 ? resume.songId : undefined,
+              positionSec: resume.positionSec,
             };
           }
           songloft.log.info(`[TaskExecutor] 无可续播进度（首次播放该歌单），从第一首开始 playlistId=${pid}`);
@@ -376,13 +380,30 @@ export class TaskExecutor {
       return '';
     };
 
+    // 描述附加选项（预设音量 / 播放时长）；仅在实际生效时展示
+    const describeExtras = (p: TaskParams, timerActive: boolean): string => {
+      const parts: string[] = [];
+      if (typeof p.volume === 'number' && p.volume >= 0 && p.volume <= 100) {
+        parts.push(`音量 ${p.volume}`);
+      }
+      if (timerActive && typeof p.stop_after_minutes === 'number') {
+        parts.push(`${p.stop_after_minutes} 分钟后停`);
+      }
+      return parts.length > 0 ? `（${parts.join('，')}）` : '';
+    };
+
     // 获取或创建设备的播放管理器并开始播放
     const pm = await this.playlistManagerMap.getOrCreate(target.accountId, target.deviceId);
+
+    // 播放前预设音量（可选）：先落目标设备，再 fan-out 分组成员；失败仅告警不阻断，
+    // 用户更在意「歌先响起来」，音量兜底会有下次调整
+    await this.applyPresetVolume(target, params);
+
     const start = await resolveStart(playlist.id);
     // 有明确目标歌曲时按 songId 定位：缓存 index 可能因歌单增删歌曲而错位（#420）
     const ok = start.songId
-      ? await pm.playPlaylistFromSong(playlist.id, start.songId, playMode, start.startIndex)
-      : await pm.play(playlist.id, start.startIndex, playMode, { randomStart: start.randomStart });
+          ? await pm.playPlaylistFromSong(playlist.id, start.songId, playMode, start.startIndex, undefined, start.positionSec)
+          : await pm.play(playlist.id, start.startIndex, playMode, { randomStart: start.randomStart, seekSeconds: start.positionSec });
     if (!ok) {
       // 歌单 ID 已失效（扫描后 auto-create 歌单 ID 变化）：刷新索引后重试一次
       if (pm.isLastPlayNotFound()) {
@@ -395,29 +416,69 @@ export class TaskExecutor {
         }
         const retryStart = await resolveStart(newPlaylist.id);
         const retryOk = retryStart.songId
-          ? await pm.playPlaylistFromSong(newPlaylist.id, retryStart.songId, playMode, retryStart.startIndex)
-          : await pm.play(newPlaylist.id, retryStart.startIndex, playMode, { randomStart: retryStart.randomStart });
+          ? await pm.playPlaylistFromSong(newPlaylist.id, retryStart.songId, playMode, retryStart.startIndex, undefined, retryStart.positionSec)
+          : await pm.play(newPlaylist.id, retryStart.startIndex, playMode, { randomStart: retryStart.randomStart, seekSeconds: retryStart.positionSec });
         if (!retryOk) {
           throw new Error(`播放歌单失败(重试后): ${newPlaylist.name}`);
         }
-        return `播放歌单「${newPlaylist.name}」${describeStart(retryStart)}成功`;
+        const retryExtras = await this.applyStopTimer(target, params);
+        return `播放歌单「${newPlaylist.name}」${describeStart(retryStart)}${describeExtras(params, retryExtras)}成功`;
       }
       throw new Error(`播放歌单失败: ${playlist.name}`);
     }
 
-    return `播放歌单「${playlist.name}」${describeStart(start)}成功`;
+    const extras = await this.applyStopTimer(target, params);
+    return `播放歌单「${playlist.name}」${describeStart(start)}${describeExtras(params, extras)}成功`;
   }
 
   /**
-   * 读取目标设备的持久化配置（找不到返回 null）
+   * 播放前预设目标设备音量（可选）：仅在 params.volume 有值且合法时执行；
+   * fan-out 到分组成员，失败仅告警不阻断播放。
    */
-  private async getDeviceConfig(target: DeviceTarget): Promise<DeviceConfig | null> {
+  private async applyPresetVolume(target: DeviceTarget, params: TaskParams): Promise<void> {
+    const v = params.volume;
+    if (v === undefined || v === null) return;
+    if (typeof v !== 'number' || v < 0 || v > 100) {
+      songloft.log.warn(`[TaskExecutor] 预设音量越界忽略 device=${target.deviceId} volume=${v}`);
+      return;
+    }
     try {
-      const devices = await this.configManager.getDevices(target.accountId);
-      return devices.find(d => d.device_id === target.deviceId) ?? null;
+      const ok = await this.minaService.setVolume(target.accountId, target.deviceId, v);
+      if (!ok) {
+        songloft.log.warn(`[TaskExecutor] 预设音量失败 device=${target.deviceId} volume=${v}`);
+        return;
+      }
+      await this.groupCoordinator?.fanOutSetVolume(target.accountId, target.deviceId, v);
+      songloft.log.info(`[TaskExecutor] 已预设播放音量 device=${target.deviceId} volume=${v}`);
     } catch (e) {
-      songloft.log.warn(`[TaskExecutor] 读取设备配置失败 device=${target.deviceId}: ${String(e)}`);
-      return null;
+      songloft.log.warn(`[TaskExecutor] 预设音量异常 device=${target.deviceId}: ${String(e)}`);
+    }
+  }
+
+  /**
+   * 播放成功后挂 SleepTimer（可选）：复用 VoiceEngine 的注册表，语音「取消定时」/
+   * 「还剩多久停」可直接接管；分组场景下 SleepTimer 到期由 pm.stop() 走 fan-out 覆盖组员，
+   * 因此只需给「本次目标设备」挂一次表。
+   * 返回是否成功挂表，供文案渲染判断。
+   */
+  private async applyStopTimer(target: DeviceTarget, params: TaskParams): Promise<boolean> {
+    const m = params.stop_after_minutes;
+    if (m === undefined || m === null) return false;
+    if (!Number.isInteger(m) || m < 1 || m > 999) {
+      songloft.log.warn(`[TaskExecutor] 播放时长越界忽略 device=${target.deviceId} minutes=${m}`);
+      return false;
+    }
+    if (!this.voiceEngine) {
+      songloft.log.warn(`[TaskExecutor] 未注入 VoiceEngine，无法挂播放时长 device=${target.deviceId}`);
+      return false;
+    }
+    try {
+      this.voiceEngine.setSleepTimer(target.accountId, target.deviceId, 'time', m);
+      songloft.log.info(`[TaskExecutor] 已挂播放时长 device=${target.deviceId} minutes=${m}`);
+      return true;
+    } catch (e) {
+      songloft.log.warn(`[TaskExecutor] 挂播放时长失败 device=${target.deviceId}: ${String(e)}`);
+      return false;
     }
   }
 

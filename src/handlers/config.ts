@@ -4,21 +4,30 @@
 import { jsonResponse } from '@songloft/plugin-sdk';
 import type { Router, HTTPRequest } from '@songloft/plugin-sdk';
 import { ConfigManager } from '../config/manager';
+import { normalizeLyricDisplaySetting } from '../config/lyric-display';
 import { ConversationMonitor } from '../conversation/monitor';
 import { Scheduler } from '../schedule/scheduler';
 import { VoiceEngine } from '../voicecmd/engine';
 import { normalizeMemoryMaxRecords } from '../memory';
 import type { MemoryService } from '../memory';
-import { setHostBaseUrl, callHostAPI } from '../utils/http';
+import { setHostBaseUrl, callHostAPI, getHostAPIBaseUrl } from '../utils/http';
 import { setDebugLog } from '../utils/debug';
-import type { SearchPriority } from '../types';
+import type { PluginConfig, SearchPriority } from '../types';
 import { DEFAULT_MUSIC_API_MODELS } from '../mina/constants';
+import { validateAIHeaders } from '../utils/ai_headers';
 
-const SEARCH_PRIORITIES: SearchPriority[] = ['parallel', 'local_first', 'external_first'];
+import { normalizeSongMatchThreshold } from '../indexing/song_match';
+
+const SEARCH_PRIORITIES: SearchPriority[] = [
+  'parallel',
+  'local_first',
+  'external_first',
+];
 
 function normalizeSearchPriority(value: unknown): SearchPriority {
-  return typeof value === 'string' && SEARCH_PRIORITIES.includes(value as SearchPriority)
-    ? value as SearchPriority
+  return typeof value === 'string' &&
+    SEARCH_PRIORITIES.includes(value as SearchPriority)
+    ? (value as SearchPriority)
     : 'parallel';
 }
 
@@ -26,9 +35,10 @@ function normalizeSearchPriority(value: unknown): SearchPriority {
 function parseBody(req: HTTPRequest): any {
   if (!req.body) return {};
   try {
-    const str = typeof req.body === 'string'
-      ? req.body
-      : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array));
+    const str =
+      typeof req.body === 'string'
+        ? req.body
+        : String.fromCharCode.apply(null, Array.from(req.body as Uint8Array));
     return JSON.parse(str);
   } catch {
     return {};
@@ -44,10 +54,17 @@ function isLoopbackAddress(host: string): boolean {
     const rest = host.slice(protoIdx + 3);
     const slashIdx = rest.indexOf('/');
     const colonIdx = rest.indexOf(':');
-    hostname = rest.slice(0, slashIdx >= 0 ? slashIdx : (colonIdx >= 0 ? colonIdx : undefined));
+    hostname = rest.slice(
+      0,
+      slashIdx >= 0 ? slashIdx : colonIdx >= 0 ? colonIdx : undefined,
+    );
   }
   hostname = hostname.toLowerCase().trim();
-  return hostname === 'localhost' || hostname.startsWith('127.') || hostname === '::1';
+  return (
+    hostname === 'localhost' ||
+    hostname.startsWith('127.') ||
+    hostname === '::1'
+  );
 }
 
 /** 获取服务器地址状态 */
@@ -70,7 +87,6 @@ export function registerConfigHandlers(
   voiceEngine: VoiceEngine,
   memoryService: MemoryService,
 ): void {
-
   // GET /config - 获取配置
   router.get('/config', async (req: HTTPRequest) => {
     try {
@@ -104,29 +120,47 @@ export function registerConfigHandlers(
           external_search_timeout: config.external_search_timeout ?? 6,
           external_search_no_import: !!config.external_search_no_import,
           search_priority: normalizeSearchPriority(config.search_priority),
+          song_match_threshold: normalizeSongMatchThreshold(
+            config.song_match_threshold,
+          ),
           music_api_model_disabled: config.music_api_model_disabled || [],
           music_api_model_defaults: [...DEFAULT_MUSIC_API_MODELS],
           indicator_light_enabled: !!config.indicator_light_enabled,
           interrupt_tts_hint_enabled: !!config.interrupt_tts_hint_enabled,
-          interrupt_tts_hint_text: config.interrupt_tts_hint_text || '正在搜索，请稍候',
+          interrupt_tts_hint_text:
+            config.interrupt_tts_hint_text || '正在搜索，请稍候',
           play_announcement_enabled: !!config.play_announcement_enabled,
-          play_announcement_template: config.play_announcement_template || '即将播放{artist}的{song}',
-          play_announcement_wait_mode: config.play_announcement_wait_mode || 'auto',
+          play_announcement_template:
+            config.play_announcement_template || '即将播放{artist}的{song}',
+          play_announcement_wait_mode:
+            config.play_announcement_wait_mode || 'auto',
           play_announcement_delay: config.play_announcement_delay ?? 3,
           play_announcement_scope: config.play_announcement_scope || 'voice',
-          conversation_poll_interval: config.conversation_poll_interval ?? 1,
+          conversation_poll_interval: config.conversation_poll_interval ?? 2,
           debug_log_enabled: !!config.debug_log_enabled,
           smart_resume_timeout: config.smart_resume_timeout ?? 30,
+          hourly_chime_resume_enabled: !!config.hourly_chime_resume_enabled,
           max_song_index: config.max_song_index ?? 10000,
           server_host_status: getServerHostStatus(config.server_host),
           suggested_addresses: suggestedAddresses,
           ai_config: aiConfig,
           default_cover_id: config.default_cover_id,
           touchscreen_lyrics_enabled: !!config.touchscreen_lyrics_enabled,
+          lyric_font_size: normalizeLyricDisplaySetting(
+            'lyric_font_size',
+            config.lyric_font_size,
+          ),
+          lyric_line_spacing: normalizeLyricDisplaySetting(
+            'lyric_line_spacing',
+            config.lyric_line_spacing,
+          ),
         },
       });
     } catch (e: any) {
-      return jsonResponse({ success: false, error: e.message || String(e) }, 500);
+      return jsonResponse(
+        { success: false, error: e.message || String(e) },
+        500,
+      );
     }
   });
 
@@ -134,64 +168,83 @@ export function registerConfigHandlers(
   router.post('/config', async (req: HTTPRequest) => {
     try {
       const body = parseBody(req);
-      const config = await configManager.getConfig();
+      if (
+        body.hourly_chime_resume_enabled !== undefined &&
+        typeof body.hourly_chime_resume_enabled !== 'boolean'
+      ) {
+        return jsonResponse(
+          {
+            success: false,
+            error: 'hourly_chime_resume_enabled must be boolean',
+          },
+          400,
+        );
+      }
+      const updates: Partial<PluginConfig> = {};
       let memoryMaxChanged = false;
 
       // 更新 server_host
       if (body.server_host !== undefined) {
-        let serverHost = typeof body.server_host === 'string' ? body.server_host.trim() : '';
-        if (serverHost && !serverHost.startsWith('http://') && !serverHost.startsWith('https://')) {
+        let serverHost =
+          typeof body.server_host === 'string' ? body.server_host.trim() : '';
+        if (
+          serverHost &&
+          !serverHost.startsWith('http://') &&
+          !serverHost.startsWith('https://')
+        ) {
           serverHost = 'http://' + serverHost;
         }
-        config.server_host = serverHost;
+        updates.server_host = serverHost;
         setHostBaseUrl(serverHost);
       }
 
       // 更新 timezone
       if (body.timezone !== undefined) {
-        config.timezone = body.timezone;
+        updates.timezone = body.timezone;
       }
 
-      // 记录本次是否需要联动 Monitor 启停（在 saveConfig 之后再执行，
+      // 记录本次是否需要联动 Monitor 启停（在 updateConfig 之后再执行，
       // 保证「先保存配置、再启停监听器」，且 start() 会 await 到设备列表初始化完成）
       let monitorAction: 'start' | 'stop' | 'restart' | null = null;
 
       // 更新 conversation_monitor_enabled（联动 Monitor 启停）
       if (body.conversation_monitor_enabled !== undefined) {
         const enabled = !!body.conversation_monitor_enabled;
-        config.conversation_monitor_enabled = enabled;
+        updates.conversation_monitor_enabled = enabled;
         monitorAction = enabled ? 'start' : 'stop';
       }
 
       // 更新 voice_command_enabled
       if (body.voice_command_enabled !== undefined) {
         const enabled = !!body.voice_command_enabled;
-        config.voice_command_enabled = enabled;
+        updates.voice_command_enabled = enabled;
         voiceEngine.setEnabled(enabled);
       }
 
       if (body.voice_memory_enabled !== undefined) {
-        config.voice_memory_enabled = !!body.voice_memory_enabled;
+        updates.voice_memory_enabled = !!body.voice_memory_enabled;
       }
 
       if (body.voice_memory_max_records !== undefined) {
-        config.voice_memory_max_records = normalizeMemoryMaxRecords(body.voice_memory_max_records);
+        updates.voice_memory_max_records = normalizeMemoryMaxRecords(
+          body.voice_memory_max_records,
+        );
         memoryMaxChanged = true;
       }
 
       // 更新 force_mp3
       if (body.force_mp3 !== undefined) {
-        config.force_mp3 = !!body.force_mp3;
+        updates.force_mp3 = !!body.force_mp3;
       }
 
       // 更新 radio_force_mp3（电台转码）
       if (body.radio_force_mp3 !== undefined) {
-        config.radio_force_mp3 = !!body.radio_force_mp3;
+        updates.radio_force_mp3 = !!body.radio_force_mp3;
       }
 
       // 更新 volume_normalize（音量均衡）
       if (body.volume_normalize !== undefined) {
-        config.volume_normalize = !!body.volume_normalize;
+        updates.volume_normalize = !!body.volume_normalize;
       }
 
       // 更新 song_transition_offset（切歌偏移秒数，负数提前 / 正数推后）
@@ -199,27 +252,43 @@ export function registerConfigHandlers(
       if (body.song_transition_offset !== undefined) {
         const offset = Number(body.song_transition_offset);
         if (Number.isFinite(offset)) {
-          config.song_transition_offset = Math.max(-30, Math.min(30, Math.round(offset)));
+          updates.song_transition_offset = Math.max(
+            -30,
+            Math.min(30, Math.round(offset)),
+          );
         }
       }
 
       // 更新 external_search_url
       if (body.external_search_url !== undefined) {
-        config.external_search_url = typeof body.external_search_url === 'string' ? body.external_search_url.trim() : '';
+        updates.external_search_url =
+          typeof body.external_search_url === 'string'
+            ? body.external_search_url.trim()
+            : '';
       }
 
       // 更新 external_search_token
       if (body.external_search_token !== undefined) {
-        config.external_search_token = typeof body.external_search_token === 'string' ? body.external_search_token.trim() : '';
+        updates.external_search_token =
+          typeof body.external_search_token === 'string'
+            ? body.external_search_token.trim()
+            : '';
       }
 
       // 更新 external_search_sources（源列表，数组顺序即优先级）
       if (body.external_search_sources !== undefined) {
-        config.external_search_sources = Array.isArray(body.external_search_sources)
+        updates.external_search_sources = Array.isArray(
+          body.external_search_sources,
+        )
           ? body.external_search_sources
-              .filter((s: any) => s && typeof s.url === 'string' && s.url.trim())
+              .filter(
+                (s: any) => s && typeof s.url === 'string' && s.url.trim(),
+              )
               .map((s: any) => ({
-                id: (typeof s.id === 'string' && s.id) ? s.id : `src_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                id:
+                  typeof s.id === 'string' && s.id
+                    ? s.id
+                    : `src_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                 name: typeof s.name === 'string' ? s.name.trim() : '',
                 url: s.url.trim(),
                 token: typeof s.token === 'string' ? s.token.trim() : '',
@@ -230,112 +299,151 @@ export function registerConfigHandlers(
 
       // 更新 external_search_enabled
       if (body.external_search_enabled !== undefined) {
-        config.external_search_enabled = !!body.external_search_enabled;
+        updates.external_search_enabled = !!body.external_search_enabled;
       }
 
       // 更新 external_search_playlist_id
       if (body.external_search_playlist_id !== undefined) {
-        config.external_search_playlist_id = typeof body.external_search_playlist_id === 'string'
-          ? body.external_search_playlist_id.trim()
-          : String(body.external_search_playlist_id);
+        updates.external_search_playlist_id =
+          typeof body.external_search_playlist_id === 'string'
+            ? body.external_search_playlist_id.trim()
+            : String(body.external_search_playlist_id);
       }
 
       // 更新 external_search_timeout
       if (body.external_search_timeout !== undefined) {
-        config.external_search_timeout = Math.max(3, Math.min(60, Number(body.external_search_timeout) || 6));
+        updates.external_search_timeout = Math.max(
+          3,
+          Math.min(60, Number(body.external_search_timeout) || 6),
+        );
       }
 
       // 更新 external_search_no_import
       if (body.external_search_no_import !== undefined) {
-        config.external_search_no_import = !!body.external_search_no_import;
+        updates.external_search_no_import = !!body.external_search_no_import;
+      }
+
+      if (body.song_match_threshold !== undefined) {
+        updates.song_match_threshold = normalizeSongMatchThreshold(
+          body.song_match_threshold,
+        );
       }
 
       // 更新 search_priority
       if (body.search_priority !== undefined) {
-        config.search_priority = normalizeSearchPriority(body.search_priority);
+        updates.search_priority = normalizeSearchPriority(body.search_priority);
       }
 
       // 更新 indicator_light_enabled
       if (body.indicator_light_enabled !== undefined) {
-        config.indicator_light_enabled = !!body.indicator_light_enabled;
+        updates.indicator_light_enabled = !!body.indicator_light_enabled;
       }
 
       // 更新 touchscreen_lyrics_enabled
       if (body.touchscreen_lyrics_enabled !== undefined) {
-        config.touchscreen_lyrics_enabled = !!body.touchscreen_lyrics_enabled;
+        updates.touchscreen_lyrics_enabled = !!body.touchscreen_lyrics_enabled;
+      }
+
+      if (Number.isFinite(body.lyric_font_size)) {
+        updates.lyric_font_size = normalizeLyricDisplaySetting(
+          'lyric_font_size',
+          body.lyric_font_size,
+        );
+      }
+      if (Number.isFinite(body.lyric_line_spacing)) {
+        updates.lyric_line_spacing = normalizeLyricDisplaySetting(
+          'lyric_line_spacing',
+          body.lyric_line_spacing,
+        );
       }
 
       // ▼ 新增这段保存逻辑：接收前端传来的值并存入 config ▼
       if (body.default_cover_id !== undefined) {
-        config.default_cover_id = String(body.default_cover_id).trim();
+        updates.default_cover_id = String(body.default_cover_id).trim();
       }
 
       // 更新 interrupt_tts_hint_enabled
       if (body.interrupt_tts_hint_enabled !== undefined) {
-        config.interrupt_tts_hint_enabled = !!body.interrupt_tts_hint_enabled;
+        updates.interrupt_tts_hint_enabled = !!body.interrupt_tts_hint_enabled;
       }
 
       // 更新 interrupt_tts_hint_text
       if (body.interrupt_tts_hint_text !== undefined) {
-        config.interrupt_tts_hint_text = typeof body.interrupt_tts_hint_text === 'string'
-          ? body.interrupt_tts_hint_text.trim()
-          : '正在搜索，请稍候';
+        updates.interrupt_tts_hint_text =
+          typeof body.interrupt_tts_hint_text === 'string'
+            ? body.interrupt_tts_hint_text.trim()
+            : '正在搜索，请稍候';
       }
 
       // 更新播放公告配置
       if (body.play_announcement_enabled !== undefined) {
-        config.play_announcement_enabled = !!body.play_announcement_enabled;
+        updates.play_announcement_enabled = !!body.play_announcement_enabled;
       }
       if (body.play_announcement_template !== undefined) {
-        config.play_announcement_template = typeof body.play_announcement_template === 'string'
-          ? body.play_announcement_template.trim()
-          : '即将播放{artist}的{song}';
+        updates.play_announcement_template =
+          typeof body.play_announcement_template === 'string'
+            ? body.play_announcement_template.trim()
+            : '即将播放{artist}的{song}';
       }
       if (body.play_announcement_wait_mode !== undefined) {
         const mode = String(body.play_announcement_wait_mode);
         if (mode === 'auto' || mode === 'fixed' || mode === 'poll') {
-          config.play_announcement_wait_mode = mode;
+          updates.play_announcement_wait_mode = mode;
         }
       }
       if (body.play_announcement_delay !== undefined) {
-        config.play_announcement_delay = Math.max(0, Math.min(10, Number(body.play_announcement_delay) || 3));
+        updates.play_announcement_delay = Math.max(
+          0,
+          Math.min(10, Number(body.play_announcement_delay) || 3),
+        );
       }
       if (body.play_announcement_scope !== undefined) {
         const scope = String(body.play_announcement_scope);
         if (scope === 'voice' || scope === 'all') {
-          config.play_announcement_scope = scope;
+          updates.play_announcement_scope = scope;
         }
       }
 
       // 更新 conversation_poll_interval（联动 Monitor 重启）
       if (body.conversation_poll_interval !== undefined) {
-        const val = Math.max(1, Math.min(30, Number(body.conversation_poll_interval) || 1));
-        config.conversation_poll_interval = val;
-        // 仅在监听器本次未被显式关闭时才重启（避免与上面的 stop 冲突）
-        if (config.conversation_monitor_enabled && monitorAction !== 'stop') {
-          monitorAction = 'restart';
-        }
+        const requestedInterval = Number(body.conversation_poll_interval);
+        const val = Number.isFinite(requestedInterval)
+          ? Math.max(1, Math.min(30, requestedInterval))
+          : 2;
+        updates.conversation_poll_interval = val;
       }
 
       // 更新 debug_log_enabled（同步到 debug 模块的缓存，热路径靠它门控日志）
       if (body.debug_log_enabled !== undefined) {
-        config.debug_log_enabled = !!body.debug_log_enabled;
-        setDebugLog(config.debug_log_enabled);
+        updates.debug_log_enabled = !!body.debug_log_enabled;
+        setDebugLog(updates.debug_log_enabled);
+      }
+
+      if (body.hourly_chime_resume_enabled !== undefined) {
+        updates.hourly_chime_resume_enabled = body.hourly_chime_resume_enabled;
       }
 
       // 更新 smart_resume_timeout
       if (body.smart_resume_timeout !== undefined) {
-        config.smart_resume_timeout = Math.max(5, Math.min(120, Number(body.smart_resume_timeout) || 30));
+        updates.smart_resume_timeout = Math.max(
+          5,
+          Math.min(120, Number(body.smart_resume_timeout) || 30),
+        );
       }
 
       // 更新 max_song_index
       if (body.max_song_index !== undefined) {
-        config.max_song_index = Math.max(1000, Math.min(100000, Number(body.max_song_index) || 10000));
+        updates.max_song_index = Math.max(
+          1000,
+          Math.min(100000, Number(body.max_song_index) || 10000),
+        );
       }
 
       // 更新 music_api_model_disabled（显式禁用 Music API 的型号清单）
       if (body.music_api_model_disabled !== undefined) {
-        config.music_api_model_disabled = Array.isArray(body.music_api_model_disabled)
+        updates.music_api_model_disabled = Array.isArray(
+          body.music_api_model_disabled,
+        )
           ? body.music_api_model_disabled
               .filter((m: any) => typeof m === 'string' && m.trim())
               .map((m: string) => m.trim().toUpperCase())
@@ -346,6 +454,9 @@ export function registerConfigHandlers(
       if (body.ai_config !== undefined) {
         const aiConfig = await configManager.getAIConfig();
         const newAI = body.ai_config as Record<string, unknown>;
+        if (newAI.custom_headers !== undefined) {
+          aiConfig.custom_headers = validateAIHeaders(newAI.custom_headers);
+        }
         if (typeof newAI.enabled === 'boolean') {
           aiConfig.enabled = newAI.enabled;
         }
@@ -367,7 +478,7 @@ export function registerConfigHandlers(
       // 更新 scheduled_tasks_enabled（联动 Scheduler 启停）
       if (body.scheduled_tasks_enabled !== undefined) {
         const enabled = !!body.scheduled_tasks_enabled;
-        config.scheduled_tasks_enabled = enabled;
+        updates.scheduled_tasks_enabled = enabled;
         if (enabled) {
           scheduler.start();
         } else {
@@ -375,7 +486,13 @@ export function registerConfigHandlers(
         }
       }
 
-      await configManager.saveConfig(config);
+      const config = await configManager.updateConfig(updates);
+      if (updates.conversation_poll_interval !== undefined && config.conversation_monitor_enabled) {
+        monitorAction = 'restart';
+      }
+      if (body.hourly_chime_resume_enabled === false) {
+        voiceEngine.cancelHourlyResumes();
+      }
 
       let memoryWarning = '';
       if (memoryMaxChanged) {
@@ -394,8 +511,8 @@ export function registerConfigHandlers(
       // 配置保存后再联动监听器启停：start() 会 await 到设备列表初始化完成，
       // 之后前端请求 /conversation/status 即可拿到真实设备数量
       if (monitorAction === 'start' || monitorAction === 'restart') {
-        conversationMonitor.stop();          // 先清理旧状态（含残留设备）
-        await conversationMonitor.start();   // 再干净启动并等待初始化
+        conversationMonitor.stop(); // 先清理旧状态（含残留设备）
+        await conversationMonitor.start(); // 再干净启动并等待初始化
       } else if (monitorAction === 'stop') {
         conversationMonitor.stop();
       }
@@ -403,9 +520,11 @@ export function registerConfigHandlers(
       // 检查保存后的地址是否有效，附带 warning
       let warning = '';
       if (!config.server_host) {
-        warning = '服务器地址为空，MIoT 智能音箱将无法播放音乐。请配置局域网 IP 地址（如 http://192.168.x.x:58091）。';
+        warning =
+          '服务器地址为空，MIoT 智能音箱将无法播放音乐。请配置局域网 IP 地址（如 http://192.168.x.x:58091）。';
       } else if (isLoopbackAddress(config.server_host)) {
-        warning = '检测到服务器地址为本地回环地址，MIoT 智能音箱将无法通过此地址访问服务器播放音乐。请使用局域网 IP 地址。';
+        warning =
+          '检测到服务器地址为本地回环地址，MIoT 智能音箱将无法通过此地址访问服务器播放音乐。请使用局域网 IP 地址。';
       }
       if (memoryWarning) {
         warning = warning ? `${warning} ${memoryWarning}` : memoryWarning;
@@ -417,7 +536,79 @@ export function registerConfigHandlers(
       }
       return jsonResponse(resp);
     } catch (e: any) {
-      return jsonResponse({ success: false, error: e.message || String(e) }, 500);
+      return jsonResponse(
+        { success: false, error: e.message || String(e) },
+        500,
+      );
+    }
+  });
+
+  // POST /search-providers/test - test a saved source without exposing host credentials to the UI.
+  router.post('/search-providers/test', async (req: HTTPRequest) => {
+    const body = parseBody(req);
+    const keyword = typeof body.keyword === 'string' ? body.keyword.trim() : '';
+    if (!keyword)
+      return jsonResponse({ success: false, error: '请输入搜索词' }, 400);
+    const config = await configManager.getConfig();
+    const source = config.external_search_sources.find(
+      (source) => source.id === body.source_id && source.enabled,
+    );
+    if (!source || !source.url)
+      return jsonResponse(
+        { success: false, error: '搜索源不存在或未启用' },
+        400,
+      );
+    const timeoutSeconds = Math.max(
+      1,
+      Math.min(60, config.external_search_timeout || 6),
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        (async () => {
+          const url = /^https?:\/\//i.test(source.url)
+            ? source.url
+            : (await getHostAPIBaseUrl()) + source.url;
+          const token =
+            source.token?.trim() || (await songloft.plugin.getToken());
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: token.startsWith('Bearer ')
+                ? token
+                : `Bearer ${token}`,
+              ...(!config.external_search_no_import && {
+                'X-Songloft-Resolve-Url': 'false',
+              }),
+            },
+            body: JSON.stringify({ keyword, quality: '320k' }),
+          });
+          if (!response.ok)
+            throw new Error(`搜索源请求失败 (${response.status})`);
+          return await response.json();
+        })(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(new Error(
+                `搜索源请求超时（${timeoutSeconds} 秒）。请检查搜索源，或调整「歌曲搜索」中的「超时（秒）」后重试。`,
+              )),
+            timeoutSeconds * 1000,
+          );
+        }),
+      ]);
+      return jsonResponse({ success: true, data: result });
+    } catch (error) {
+      return jsonResponse(
+        {
+          success: false,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        502,
+      );
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   });
 
@@ -446,7 +637,9 @@ export function registerConfigHandlers(
         });
       }
     } catch (e) {
-      songloft.log.warn('[config] Failed to load registered search providers: ' + String(e));
+      songloft.log.warn(
+        '[config] Failed to load registered search providers: ' + String(e),
+      );
     }
 
     interface HostPlugin {
@@ -456,7 +649,10 @@ export function registerConfigHandlers(
 
     let installedPlugins: HostPlugin[] = [];
     try {
-      const data = await callHostAPI<{ plugins: HostPlugin[] }>('GET', '/api/v1/jsplugins/');
+      const data = await callHostAPI<{ plugins: HostPlugin[] }>(
+        'GET',
+        '/api/v1/jsplugins/',
+      );
       installedPlugins = data.plugins || [];
     } catch (e) {
       songloft.log.warn('[config] Failed to fetch plugin list: ' + String(e));
@@ -465,7 +661,9 @@ export function registerConfigHandlers(
     // 只返回真实安装（且已启用）的搜索提供方，过滤未安装的内置兜底项
     const providers = Array.from(byEntryPath.values())
       .map((p) => {
-        const found = installedPlugins.find((ip) => ip.entry_path === p.entryPath);
+        const found = installedPlugins.find(
+          (ip) => ip.entry_path === p.entryPath,
+        );
         return {
           id: p.entryPath,
           name: p.name,

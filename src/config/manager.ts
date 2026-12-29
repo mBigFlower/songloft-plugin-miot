@@ -3,6 +3,8 @@
 
 /// <reference types="@songloft/plugin-sdk" />
 
+import { normalizeSongMatchThreshold } from '../indexing/song_match';
+
 import type {
   PluginConfig,
   ExternalSearchSource,
@@ -10,6 +12,7 @@ import type {
   AccountConfig,
   DeviceConfig,
   DeviceGroup,
+  ProgressGroup,
   DeviceTargetRef,
   WebhookConfig,
   VoiceCommand,
@@ -19,19 +22,27 @@ import type {
   PlaylistProgress,
   PlaylistProgressStore,
 } from '../types';
+import { DEFAULT_CHAT_CONFIG, readChatConfig, validateChatConfig } from '../chat/types';
+import type { ChatConfig } from '../chat/types';
+
 import { DEFAULT_MEMORY_MAX_RECORDS, normalizeMemoryMaxRecords } from '../memory/types';
-import { getDefaultVoiceCommands } from '../voicecmd/defaults';
+import { getDefaultVoiceCommands, PLAY_LOCAL_SONG_KEYWORD } from '../voicecmd/defaults';
 
 // ===== 存储键常量 =====
 const STORAGE_KEY_CONFIG = 'config';
 const STORAGE_KEY_ACCOUNTS = 'accounts';
 const STORAGE_KEY_WEBHOOKS = 'webhooks';
 const STORAGE_KEY_VOICE_COMMANDS = 'voice_commands';
+// 自定义口令独立存储：Web/App 保存内置口令时不会覆盖自定义动作链。
+const STORAGE_KEY_CUSTOM_VOICE_COMMANDS = 'custom_voice_commands';
+const STORAGE_KEY_PLAY_LOCAL_SONG_MIGRATED = 'voice_commands:play_local_song_migrated';
+const STORAGE_KEY_RANDOM_PLAYBACK_MIGRATED = 'voice_commands:random_playback_migrated';
 const STORAGE_KEY_SCHEDULED_TASKS = 'scheduled_tasks';
 const STORAGE_KEY_SCHEDULE_LOGS = 'schedule_logs';
 const STORAGE_KEY_AI_CONFIG = 'ai_config';
 const STORAGE_KEY_SEARCH_PROVIDERS = 'search_provider_registry';
 const STORAGE_KEY_DEVICE_GROUPS = 'device_groups';
+const STORAGE_KEY_PROGRESS_GROUPS = 'playlist_progress_groups';
 const STORAGE_KEY_PLAYLIST_PROGRESS = 'playlist_progress';
 
 /** 搜索源候选注册默认搜索子路径 */
@@ -41,7 +52,7 @@ const DEFAULT_SEARCH_PATH = '/api/search/topone';
 const MAX_SCHEDULE_LOGS = 200;
 
 /**
- * 每台设备最多记多少个歌单的播放进度。
+ * 每个播放范围最多记多少个歌单的播放进度。
  * 进度是每次切歌都要写的热数据，整表以一个 JSON 落在 storage 里，必须有界：
  * 超出后按 updated_at 淘汰最久没播的歌单（用户几乎不会在 30 个歌单之间来回切）。
  */
@@ -56,6 +67,10 @@ const MAX_PLAYLIST_PROGRESS_PER_DEVICE = 30;
  */
 export function playlistProgressScope(accountId: string, deviceId: string): string {
   return accountId + ':' + deviceId;
+}
+
+export function progressGroupScope(groupId: string): string {
+  return 'progress:' + groupId;
 }
 
 /** 默认插件配置 */
@@ -81,6 +96,7 @@ function defaultPluginConfig(): PluginConfig {
     external_search_timeout: 6,
     external_search_no_import: false,
     search_priority: 'parallel',
+    song_match_threshold: 70,
     indicator_light_enabled: true,
     default_cover_id: '1732418460076477549',
     touchscreen_lyrics_enabled: false,
@@ -91,9 +107,10 @@ function defaultPluginConfig(): PluginConfig {
     play_announcement_wait_mode: 'auto',
     play_announcement_delay: 3,
     play_announcement_scope: 'voice',
-    conversation_poll_interval: 1,
+    conversation_poll_interval: 2,
     debug_log_enabled: false,
     smart_resume_timeout: 30,
+    hourly_chime_resume_enabled: false,
     max_song_index: 10000,
     ai_config: defaultAIConfig(),
   };
@@ -105,6 +122,7 @@ function defaultAIConfig(): AIConfig {
     enabled: false,
     api_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     api_key: '',
+    custom_headers: {},
     model: 'qwen-flash',
     timeout: 6,
   };
@@ -132,9 +150,33 @@ export class ConfigManager {
   //   getConfig 每次返回浅合并的新对象，不暴露缓存引用。
   private accountsCache: Promise<AccountConfig[]> | null = null;
   private configCache: Promise<Partial<PluginConfig>> | null = null;
+  private configWrite: Promise<unknown> = Promise.resolve();
   // 歌单进度表：每次切歌都要读改写，不缓存就是每首歌一次多余的 storage.get。
   // 与上面两个 key 同一套约定（缓存 in-flight Promise + 写穿透）。
   private playlistProgressCache: Promise<PlaylistProgressStore> | null = null;
+  private playlistProgressWrite: Promise<void> = Promise.resolve();
+
+  private chatConfigWrite: Promise<unknown> = Promise.resolve();
+
+  async getChatConfig(): Promise<ChatConfig> {
+    await this.chatConfigWrite.catch(() => { });
+    const raw = await songloft.storage.get('chat_config_v1');
+    if (!raw) return validateChatConfig({});
+    try { return readChatConfig(JSON.parse(raw as string)); }
+    catch { throw new Error('AI 对话配置损坏，原配置已保留'); }
+  }
+
+  saveChatConfig(updates: Partial<ChatConfig>): Promise<ChatConfig> {
+    const pending = this.chatConfigWrite.catch(() => { }).then(async () => {
+      const raw = await songloft.storage.get('chat_config_v1');
+      const current = raw ? readChatConfig(JSON.parse(raw as string)) : DEFAULT_CHAT_CONFIG;
+      const next = validateChatConfig(updates, current);
+      await songloft.storage.set('chat_config_v1', JSON.stringify(next));
+      return next;
+    });
+    this.chatConfigWrite = pending;
+    return pending;
+  }
 
   // ===== 通用存储读写 =====
 
@@ -161,45 +203,37 @@ export class ConfigManager {
   /** 获取插件全局配置（与默认值合并，确保新增字段有默认值） */
   async getConfig(): Promise<PluginConfig> {
     if (this.configCache === null) {
-      this.configCache = this.load<Partial<PluginConfig>>(STORAGE_KEY_CONFIG, {});
+      this.configCache = this.loadConfig().catch(error => {
+        this.configCache = null;
+        throw error;
+      });
     }
     const stored = await this.configCache;
-    // 旧字段 conversation_poll_debug 更名为 debug_log_enabled。只在新字段缺席时
-    // 迁移旧值，确保只走一次；随后清空旧字段并落盘，防止后续再看到残留触发迁移。
-    const legacyPollDebug = (stored as any).conversation_poll_debug;
-    let migratedDebugLog = false;
-    if (stored.debug_log_enabled === undefined && typeof legacyPollDebug === 'boolean') {
-      stored.debug_log_enabled = legacyPollDebug;
-      migratedDebugLog = true;
-    }
-    if ('conversation_poll_debug' in (stored as Record<string, unknown>)) {
-      delete (stored as Record<string, unknown>).conversation_poll_debug;
-      migratedDebugLog = true;
-    }
     const merged = { ...defaultPluginConfig(), ...stored };
+    merged.song_match_threshold = normalizeSongMatchThreshold(stored.song_match_threshold);
     merged.voice_memory_enabled = stored.voice_memory_enabled !== false;
     merged.voice_memory_max_records = normalizeMemoryMaxRecords(stored.voice_memory_max_records);
-    if (migratedDebugLog) {
-      await this.save(STORAGE_KEY_CONFIG, stored);
-      this.configCache = Promise.resolve(stored);
-    }
-    // 旧单值外部搜索源迁移：sources 为空时合成为 legacy 源
     merged.external_search_sources = this.normalizeSearchSources(merged);
-    // 旧单值字段（external_search_url/token，已 @deprecated）一次性别名迁移落盘：
-    // 只要存储里还残留旧字段就清空并写回，否则配置页删除「已迁移的搜索源」后，
-    // 下一次 getConfig 又会从残留旧字段重新合成出该源——表现为删了还冒出来、
-    // 只剩一个源时「删不掉必须保留一个」。合成源写入数组后成为真实条目，可正常删除。
-    if ((merged.external_search_url || '').trim()) {
-      const next: Partial<PluginConfig> = {
-        ...stored,
-        external_search_url: '',
-        external_search_token: '',
-        external_search_sources: merged.external_search_sources,
-      };
-      await this.save(STORAGE_KEY_CONFIG, next);
-      this.configCache = Promise.resolve(next);
-    }
     return merged;
+  }
+
+  private async loadConfig(): Promise<Partial<PluginConfig>> {
+    const stored = await this.load<Partial<PluginConfig> & { conversation_poll_debug?: boolean }>(STORAGE_KEY_CONFIG, {});
+    // 并发读取共用一次迁移，避免迟到的旧配置写回覆盖新的设置。
+    const legacy = 'conversation_poll_debug' in stored || Boolean(stored.external_search_url?.trim());
+    if (!legacy) return stored;
+
+    if (stored.debug_log_enabled === undefined && typeof stored.conversation_poll_debug === 'boolean') {
+      stored.debug_log_enabled = stored.conversation_poll_debug;
+    }
+    delete stored.conversation_poll_debug;
+    if (stored.external_search_url?.trim()) {
+      stored.external_search_sources = this.normalizeSearchSources({ ...defaultPluginConfig(), ...stored });
+      stored.external_search_url = '';
+      stored.external_search_token = '';
+    }
+    await this.save(STORAGE_KEY_CONFIG, stored);
+    return stored;
   }
 
   /**
@@ -234,7 +268,20 @@ export class ConfigManager {
   /** 保存插件全局配置 */
   async saveConfig(config: PluginConfig): Promise<void> {
     await this.save(STORAGE_KEY_CONFIG, config);
-    this.configCache = Promise.resolve(config);
+    this.configCache = config.external_search_url?.trim() ? null : Promise.resolve(config);
+  }
+
+  /** 串行合并各入口提交的字段，避免并发更新覆盖其他设置。 */
+  updateConfig(updates: Partial<PluginConfig>, current?: () => boolean): Promise<PluginConfig> {
+    const pending = this.configWrite.catch(() => {}).then(async () => {
+      const config = await this.getConfig();
+      if (current?.() === false) return config;
+      const next = { ...config, ...updates };
+      await this.saveConfig(next);
+      return next;
+    });
+    this.configWrite = pending;
+    return pending;
   }
 
   // ===== 账号管理（存储层） =====
@@ -341,14 +388,21 @@ export class ConfigManager {
     return store;
   }
 
-  private async savePlaylistProgressStore(store: PlaylistProgressStore): Promise<void> {
-    await this.save(STORAGE_KEY_PLAYLIST_PROGRESS, store);
-    this.playlistProgressCache = Promise.resolve(store);
+  private updatePlaylistProgressStore(update: (store: PlaylistProgressStore) => boolean): Promise<void> {
+    const pending = this.playlistProgressWrite.catch(() => {}).then(async () => {
+      const store = { ...await this.getPlaylistProgressStore() };
+      if (!update(store)) return;
+      await this.save(STORAGE_KEY_PLAYLIST_PROGRESS, store);
+      this.playlistProgressCache = Promise.resolve(store);
+    });
+    this.playlistProgressWrite = pending;
+    return pending;
   }
 
   /** 读取某设备在某歌单的播放进度；无有效记录返回 null */
   async getPlaylistProgress(scopeKey: string, playlistId: number): Promise<PlaylistProgress | null> {
     if (!scopeKey || !playlistId || playlistId <= 0) return null;
+    await this.playlistProgressWrite.catch(() => {});
     const store = await this.getPlaylistProgressStore();
     const list = store[scopeKey];
     if (!Array.isArray(list)) return null;
@@ -357,48 +411,208 @@ export class ConfigManager {
   }
 
   /** 写入某设备在某歌单的播放进度（同歌单覆盖，超出上限淘汰最久没播的） */
-  async savePlaylistProgress(scopeKey: string, progress: PlaylistProgress): Promise<void> {
+  async savePlaylistProgress(scopeKey: string, progress: PlaylistProgress, modeOnly = false): Promise<void> {
     if (!scopeKey || !progress || progress.playlist_id <= 0 || progress.song_id <= 0) return;
-    const store = await this.getPlaylistProgressStore();
-    const kept = (Array.isArray(store[scopeKey]) ? store[scopeKey] : [])
-      .filter(p => p && p.playlist_id > 0 && p.song_id > 0 && p.playlist_id !== progress.playlist_id);
-    kept.push(progress);
-    kept.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-    store[scopeKey] = kept.slice(0, MAX_PLAYLIST_PROGRESS_PER_DEVICE);
-    await this.savePlaylistProgressStore(store);
+    await this.updatePlaylistProgressStore(store => {
+      const list = (Array.isArray(store[scopeKey]) ? store[scopeKey] : [])
+        .filter(p => p && p.playlist_id > 0 && p.song_id > 0);
+      const previous = list.find(p => p.playlist_id === progress.playlist_id);
+      const kept = list.filter(p => p.playlist_id !== progress.playlist_id);
+      const anchor = modeOnly && previous ? previous : progress;
+      kept.push({ ...anchor, play_mode: progress.play_mode ?? previous?.play_mode });
+      kept.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+      store[scopeKey] = kept.slice(0, MAX_PLAYLIST_PROGRESS_PER_DEVICE);
+      return true;
+    });
   }
 
   /** 删除某设备在某歌单的播放进度（歌单 ID 已失效时清理）；无记录则静默 */
   async removePlaylistProgress(scopeKey: string, playlistId: number): Promise<void> {
     if (!scopeKey || !playlistId || playlistId <= 0) return;
-    const store = await this.getPlaylistProgressStore();
-    const list = store[scopeKey];
-    if (!Array.isArray(list)) return;
-    const filtered = list.filter(p => !p || p.playlist_id !== playlistId);
-    if (filtered.length === list.length) return;
-    if (filtered.length === 0) {
-      delete store[scopeKey];
-    } else {
-      store[scopeKey] = filtered;
-    }
-    await this.savePlaylistProgressStore(store);
+    await this.updatePlaylistProgressStore(store => {
+      const list = store[scopeKey];
+      if (!Array.isArray(list)) return false;
+      const filtered = list.filter(p => !p || p.playlist_id !== playlistId);
+      if (filtered.length === list.length) return false;
+      if (filtered.length === 0) {
+        delete store[scopeKey];
+      } else {
+        store[scopeKey] = filtered;
+      }
+      return true;
+    });
   }
 
   /** 删除某账号下所有设备的歌单进度（账号被移除时调用） */
   async removePlaylistProgressByAccount(accountId: string): Promise<void> {
     if (!accountId) return;
-    const store = await this.getPlaylistProgressStore();
     const prefix = accountId + ':';
-    let changed = false;
-    for (const key of Object.keys(store)) {
-      if (key.startsWith(prefix)) {
-        delete store[key];
-        changed = true;
+    await this.updatePlaylistProgressStore(store => {
+      const keys = Object.keys(store).filter(key => key.startsWith(prefix));
+      for (const key of keys) delete store[key];
+      return keys.length > 0;
+    });
+    const groups = await this.getProgressGroups();
+    const removedGroupIds: string[] = [];
+    let groupsChanged = false;
+    const remainingGroups = groups.flatMap(group => {
+      const members = group.members.filter(member => member.account_id !== accountId);
+      if (members.length !== group.members.length) groupsChanged = true;
+      if (members.length < 2) {
+        removedGroupIds.push(group.id);
+        return [];
       }
+      return [{ ...group, members, updated_at: new Date().toISOString() }];
+    });
+    if (groupsChanged) {
+      await this.saveProgressGroups(remainingGroups);
+      await this.updatePlaylistProgressStore(store => {
+        let changed = false;
+        for (const groupId of removedGroupIds) {
+          const scope = progressGroupScope(groupId);
+          if (scope in store) {
+            delete store[scope];
+            changed = true;
+          }
+        }
+        return changed;
+      });
     }
-    if (changed) {
-      await this.savePlaylistProgressStore(store);
+  }
+
+  private async copyProgressScope(sourceScope: string, targetScope: string): Promise<void> {
+    if (!sourceScope || !targetScope || sourceScope === targetScope) return;
+    await this.updatePlaylistProgressStore(store => {
+      const source = Array.isArray(store[sourceScope]) ? store[sourceScope] : [];
+      if (!source.length) return false;
+      const target = Array.isArray(store[targetScope]) ? store[targetScope] : [];
+      const byPlaylist = new Map<number, PlaylistProgress>();
+      for (const item of [...target, ...source]) {
+        if (!item || item.playlist_id <= 0 || item.song_id <= 0) continue;
+        const previous = byPlaylist.get(item.playlist_id);
+        if (!previous || (item.updated_at || 0) >= (previous.updated_at || 0)) {
+          byPlaylist.set(item.playlist_id, item);
+        }
+      }
+      store[targetScope] = [...byPlaylist.values()]
+        .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+        .slice(0, MAX_PLAYLIST_PROGRESS_PER_DEVICE);
+      return true;
+    });
+  }
+
+  private async mergeProgressScopes(targetScope: string, sourceScopes: string[]): Promise<void> {
+    const uniqueSources = [...new Set(sourceScopes.filter(scope => scope && scope !== targetScope))];
+    if (!uniqueSources.length) return;
+    await this.updatePlaylistProgressStore(store => {
+      const byPlaylist = new Map<number, PlaylistProgress>();
+      for (const scope of [targetScope, ...uniqueSources]) {
+        const list = Array.isArray(store[scope]) ? store[scope] : [];
+        for (const item of list) {
+          if (!item || item.playlist_id <= 0 || item.song_id <= 0) continue;
+          const previous = byPlaylist.get(item.playlist_id);
+          if (!previous || (item.updated_at || 0) >= (previous.updated_at || 0)) {
+            byPlaylist.set(item.playlist_id, item);
+          }
+        }
+      }
+      if (!byPlaylist.size) return false;
+      store[targetScope] = [...byPlaylist.values()]
+        .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+        .slice(0, MAX_PLAYLIST_PROGRESS_PER_DEVICE);
+      return true;
+    });
+  }
+
+  private async seedProgressGroupMembers(group: ProgressGroup, members: DeviceTargetRef[]): Promise<void> {
+    const source = progressGroupScope(group.id);
+    for (const member of members) {
+      await this.copyProgressScope(source, playlistProgressScope(member.account_id, member.device_id));
     }
+  }
+
+  private async mergeProgressGroupMembers(group: ProgressGroup): Promise<void> {
+    const sourceScopes = group.members.map(member => playlistProgressScope(member.account_id, member.device_id));
+    await this.mergeProgressScopes(progressGroupScope(group.id), sourceScopes);
+  }
+
+  async getProgressGroups(): Promise<ProgressGroup[]> {
+    return this.load<ProgressGroup[]>(STORAGE_KEY_PROGRESS_GROUPS, []);
+  }
+
+  async saveProgressGroups(groups: ProgressGroup[]): Promise<void> {
+    await this.save(STORAGE_KEY_PROGRESS_GROUPS, groups);
+  }
+
+  private stripMembersFromProgressGroups(
+    groups: ProgressGroup[],
+    members: DeviceTargetRef[],
+    exceptGroupId?: string,
+  ): ProgressGroup[] {
+    const claimed = new Set(members.map(m => `${m.account_id}:${m.device_id}`));
+    for (const group of groups) {
+      if (exceptGroupId && group.id === exceptGroupId) continue;
+      group.members = group.members.filter(member => !claimed.has(`${member.account_id}:${member.device_id}`));
+    }
+    return groups;
+  }
+
+  async addProgressGroup(group: ProgressGroup): Promise<void> {
+    const groups = await this.getProgressGroups();
+    if (groups.some(item => item.id === group.id)) throw new Error(`Progress group already exists: ${group.id}`);
+    const existingGroups = groups.filter(existing => group.members.some(member =>
+      existing.members.some(item => item.account_id === member.account_id && item.device_id === member.device_id)));
+    for (const existing of existingGroups) {
+      await this.seedProgressGroupMembers(existing, group.members.filter(member =>
+        existing.members.some(item => item.account_id === member.account_id && item.device_id === member.device_id)));
+    }
+    this.stripMembersFromProgressGroups(groups, group.members);
+    groups.push(group);
+    await this.saveProgressGroups(groups);
+    await this.mergeProgressGroupMembers(group);
+  }
+
+  async updateProgressGroup(groupId: string, updates: Partial<ProgressGroup>): Promise<void> {
+    const groups = await this.getProgressGroups();
+    const index = groups.findIndex(group => group.id === groupId);
+    if (index < 0) throw new Error(`Progress group not found: ${groupId}`);
+    const previous = groups[index];
+    const next = { ...previous, ...updates, id: groupId, updated_at: new Date().toISOString() };
+    if (updates.members) {
+      const removed = previous.members.filter(member => !next.members.some(item =>
+        item.account_id === member.account_id && item.device_id === member.device_id));
+      await this.seedProgressGroupMembers(previous, removed);
+      const existingGroups = groups.filter(group => group.id !== groupId && next.members.some(member =>
+        group.members.some(item => item.account_id === member.account_id && item.device_id === member.device_id)));
+      for (const existing of existingGroups) {
+        await this.seedProgressGroupMembers(existing, next.members.filter(member =>
+          existing.members.some(item => item.account_id === member.account_id && item.device_id === member.device_id)));
+      }
+      this.stripMembersFromProgressGroups(groups, next.members, groupId);
+    }
+    groups[index] = next;
+    await this.saveProgressGroups(groups);
+    await this.mergeProgressGroupMembers(next);
+  }
+
+  async removeProgressGroup(groupId: string): Promise<void> {
+    const groups = await this.getProgressGroups();
+    const group = groups.find(item => item.id === groupId);
+    if (!group) throw new Error(`Progress group not found: ${groupId}`);
+    await this.seedProgressGroupMembers(group, group.members);
+    await this.saveProgressGroups(groups.filter(item => item.id !== groupId));
+    await this.updatePlaylistProgressStore(store => {
+      const scope = progressGroupScope(groupId);
+      if (!(scope in store)) return false;
+      delete store[scope];
+      return true;
+    });
+  }
+
+  async findProgressGroup(accountId: string, deviceId: string): Promise<ProgressGroup | null> {
+    const groups = await this.getProgressGroups();
+    return groups.find(group => group.members.some(member =>
+      member.account_id === accountId && member.device_id === deviceId)) || null;
   }
 
   // ===== Webhook管理 =====
@@ -478,18 +692,60 @@ export class ConfigManager {
 
   // ===== 语音口令 =====
 
+  async migratePlayLocalSongKeyword(): Promise<void> {
+    if (await this.load(STORAGE_KEY_PLAY_LOCAL_SONG_MIGRATED, false)) return;
+
+    const commands = await this.load<VoiceCommand[]>(STORAGE_KEY_VOICE_COMMANDS, []);
+    const keywords = commands.find(command => command.type === 'play_song')?.keywords;
+    if (Array.isArray(keywords) && !keywords.includes(PLAY_LOCAL_SONG_KEYWORD)) {
+      keywords.push(PLAY_LOCAL_SONG_KEYWORD);
+      await this.saveVoiceCommands(commands);
+    }
+    // 后续仍可在设置中删除该口令词。
+    await this.save(STORAGE_KEY_PLAY_LOCAL_SONG_MIGRATED, true);
+  }
+
   /** 获取语音口令配置，存储为空时回退到默认口令 */
   async getVoiceCommands(): Promise<VoiceCommand[]> {
     const commands = await this.load<VoiceCommand[]>(STORAGE_KEY_VOICE_COMMANDS, []);
     if (commands.length === 0) {
       return getDefaultVoiceCommands();
     }
-    return commands;
+    // 老用户升级后补齐新增的默认口令（如 play_index、sleep_timer 系列），
+    // 用 type+param 组合去重：set_play_mode 一个 type 对应多个默认条目（random/single/…），
+    // 必须按 param 区分才不会把兄弟条目一起判为"已存在"。仅在读取时合并，不写回存储，
+    // 用户下次在设置页保存时才落盘。
+    const defaults = getDefaultVoiceCommands();
+    const seen = new Set(commands.map(c => `${c.type}::${c.param ?? ''}`));
+    const missing = defaults.filter(d => !seen.has(`${d.type}::${d.param ?? ''}`));
+    return missing.length > 0 ? [...commands, ...missing] : commands;
+  }
+
+  async migrateRandomPlaybackKeywords(): Promise<void> {
+    if (await this.load(STORAGE_KEY_RANDOM_PLAYBACK_MIGRATED, false)) return;
+    const commands = await this.load<VoiceCommand[]>(STORAGE_KEY_VOICE_COMMANDS, []);
+    const random = commands.find(command => command.type === 'set_play_mode' && command.param === 'random');
+    if (Array.isArray(random?.keywords) && random.keywords.length === 2 &&
+        random.keywords.includes('随机播放') && random.keywords.includes('随机模式')) {
+      random.keywords.push('随机播放歌曲', '随机播放音乐');
+      await this.saveVoiceCommands(commands);
+    }
+    await this.save(STORAGE_KEY_RANDOM_PLAYBACK_MIGRATED, true);
   }
 
   /** 保存语音口令配置 */
   async saveVoiceCommands(commands: VoiceCommand[]): Promise<void> {
     await this.save(STORAGE_KEY_VOICE_COMMANDS, commands);
+  }
+
+  /** 获取自定义语音口令（一句口令触发一串动作） */
+  async getCustomVoiceCommands(): Promise<VoiceCommand[]> {
+    return this.load<VoiceCommand[]>(STORAGE_KEY_CUSTOM_VOICE_COMMANDS, []);
+  }
+
+  /** 保存自定义语音口令（整表覆盖；与内置 voice_commands 互不影响） */
+  async saveCustomVoiceCommands(commands: VoiceCommand[]): Promise<void> {
+    await this.save(STORAGE_KEY_CUSTOM_VOICE_COMMANDS, commands);
   }
 
   // ===== AI 配置 =====
