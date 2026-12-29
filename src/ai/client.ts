@@ -1,6 +1,7 @@
 import { createAIRequest } from './protocol';
 import type { AIConnection, AIMessage } from './protocol';
 export type { AIMessage } from './protocol';
+import { requestWorkBuddy } from './workbuddy';
 import { requestAI } from '../utils/ai_request';
 import { aiRequestHeaders } from '../utils/ai_headers';
 import type { HTTPStream } from '@songloft/plugin-sdk';
@@ -72,7 +73,9 @@ export class AIClient {
     });
   }
   request(config: AIConnection, messages: AIMessage[], kind: 'chat' | 'summary' | 'memory', current = () => true, scope = '', control: AIRequestControl = {}): Promise<string> {
-    if (!config.api_url || !config.api_key || !config.model)
+    const workbuddy = config.api_protocol === 'workbuddy';
+    // WorkBuddy 本地网关：密钥可留空（--auth none），模型名由网关自行决定
+    if (!config.api_url || (!workbuddy && (!config.api_key || !config.model)))
       return Promise.reject(new Error('AI 配置不完整'));
     return new Promise((resolve, reject) => {
       const queue = kind === 'chat' ? this.queue : this.backgroundQueue;
@@ -82,6 +85,10 @@ export class AIClient {
       }
       queue.push({
         scope, current, resolve: v => resolve(v as string), reject, run: async () => {
+          if (workbuddy) {
+            const seconds = Math.max(1, Math.min(300, Number(config.timeout) || 30));
+            return await requestWorkBuddy(config, messages, current, seconds * 1000, { onProgress: control.onProgress });
+          }
           const streaming = kind === 'chat' && control.streaming !== false && typeof songloft.net?.httpStream === 'function';
           const request = createAIRequest(config, messages, kind, streaming, control.webSearch === true);
           const { endpoint, thinkingDisabled } = request;

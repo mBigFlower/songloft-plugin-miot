@@ -981,6 +981,9 @@ export default function ChatSettings(props: any) {
                   modelValue={vm.config.api_protocol}
                   onUpdateModelValue={($event: any) => {
                     vm.config.api_protocol = $event;
+                    // WorkBuddy 本地网关是异步任务，默认给足等待时间
+                    if ($event === 'workbuddy' && vm.config.timeout < 60)
+                      vm.config.timeout = 180;
                   }}
                   options={[
                     {
@@ -988,6 +991,7 @@ export default function ChatSettings(props: any) {
                       label: '兼容模式（Chat Completions）',
                     },
                     { value: 'responses', label: '搜索工具模式（Responses）' },
+                    { value: 'workbuddy', label: 'WorkBuddy 本地网关' },
                   ]}
                   aria-label="问答接口协议"
                 ></SlSelect>
@@ -998,6 +1002,13 @@ export default function ChatSettings(props: any) {
                   Responses。切换后请重新测试。
                 </text>
               </NativeView>
+              {vm.config.api_protocol === 'workbuddy' ? (
+                <NativeView>
+                  <text>
+                    WorkBuddy 本地网关：地址填 http://宿主机IP:8090，密钥填服务密码（未开启认证可留空），模型可留空。语音问答仍需等任务跑完才播报。
+                  </text>
+                </NativeView>
+              ) : null}
               {vm.config.connection === 'independent' ? (
                 <AIHeadersField
                   modelValue={vm.customHeaders}
@@ -1020,12 +1031,15 @@ export default function ChatSettings(props: any) {
                 <text>填写模型接口支持的参数。留空使用默认设置。</text>
               </NativeView>
               <NativeView className="chat-field">
-                <text>请求超时（1–30 秒）</text>
+                <text>
+                  请求超时（1–
+                  {vm.config.api_protocol === 'workbuddy' ? 300 : 30} 秒）
+                </text>
                 <SlInput
                   modelValue={String(vm.config.timeout)}
                   type="number"
                   min={1}
-                  max={30}
+                  max={vm.config.api_protocol === 'workbuddy' ? 300 : 30}
                   step={1}
                   unit="秒"
                   aria-label="问答超时"

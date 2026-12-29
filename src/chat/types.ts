@@ -54,7 +54,7 @@ export function validateChatConfig(raw: Partial<ChatConfig>, current = DEFAULT_C
     }
   }
   if (raw.api_protocol !== undefined) {
-    if (!['chat_completions', 'responses'].includes(raw.api_protocol))
+    if (!['chat_completions', 'responses', 'workbuddy'].includes(raw.api_protocol))
       throw new Error('api_protocol 无效');
     next.api_protocol = raw.api_protocol;
   }
@@ -63,7 +63,8 @@ export function validateChatConfig(raw: Partial<ChatConfig>, current = DEFAULT_C
       throw new Error('connection 无效');
     next.connection = raw.connection;
   }
-  for (const [key, min, max] of [['timeout', 1, 30], ['followup_seconds', 0, 300], ['context_turns', 0, 24], ['history_limit', 12, 500], ['history_days', 1, 30]] as const) {
+  // WorkBuddy 本地网关是异步任务，一轮可能几十秒到几分钟，放宽超时上限
+  for (const [key, min, max] of [['timeout', 1, next.api_protocol === 'workbuddy' ? 300 : 30], ['followup_seconds', 0, 300], ['context_turns', 0, 24], ['history_limit', 12, 500], ['history_days', 1, 30]] as const) {
     if (raw[key] !== undefined) {
       if (!Number.isInteger(raw[key]) || raw[key]! < min || raw[key]! > max)
         throw new Error(`${key} 必须在 ${min}–${max} 之间`);

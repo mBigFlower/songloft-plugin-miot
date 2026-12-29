@@ -8,7 +8,7 @@ export interface AIMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
 }
-export type AIProtocol = 'chat_completions' | 'responses';
+export type AIProtocol = 'chat_completions' | 'responses' | 'workbuddy';
 export type AIConnection = AIConfig & { api_protocol?: AIProtocol; custom_body?: Record<string, unknown>; };
 
 /** Protocol-specific wire formats; transport, scheduling and cancellation stay in AIClient. */
