@@ -63,6 +63,9 @@ export function registerChatHandlers(router: Router, config: ConfigManager, chat
   }));
   router.get('/chat/models', wrap(async () => {
     const connection = chatConnection(await config.getChatConfig(), await config.getAIConfig());
+    // 本地网关不提供模型列表，模型名由网关自行决定
+    if (connection.api_protocol === 'workbuddy')
+      return jsonResponse({ models: [] });
     if (!connection.api_url || !connection.api_key)
       throw new Error('AI 对话连接配置不完整');
     const models = await requestAI(aiModelsUrl(connection.api_url), { method: 'GET', headers: aiRequestHeaders(connection) }, connection.timeout, { kind: 'models' }, async (response) => {

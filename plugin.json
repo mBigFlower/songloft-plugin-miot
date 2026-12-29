@@ -30,8 +30,8 @@
   ],
   "updateUrl": "https://raw.githubusercontent.com/songloft-org/songloft-plugin-miot/main/plugin.json",
   "download_url": "https://github.com/songloft-org/songloft-plugin-miot/releases/download/v2026.12.29.0/miot.jsplugin.zip",
-  "entryHash": "1f333ec5c8ecca71e8b85ad2f4681a64e1c4deaa35f9ca0de0109d459f23f9dc",
-  "zipHash": "e9f078393a9667c56b3b86273edb6a5c7a97fd12aac7b6fb7a992d92410926b5",
+  "entryHash": "cbd0f47d0f967acacbaa9ff1caaba6af18003cfcdee77e4e943e57ecf761fee2",
+  "zipHash": "af4197007eb7e8c22039d559f42660c8f432d436a042cf860a93bf731272e3fb",
   "releaseSource": "a18e58a949b511accf85b798f391c6686e4951e1",
   "staticHash": false
 }

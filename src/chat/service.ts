@@ -79,7 +79,8 @@ export class AIChatService {
     if (!config.enabled)
       throw new Error('AI 对话未启用');
     const connection = chatConnection(config, await this.config.getAIConfig());
-    if (!connection.api_url || !connection.api_key || !connection.model)
+    // WorkBuddy 本地网关：密钥可留空（--auth none），模型名由网关自行决定
+    if (!connection.api_url || (connection.api_protocol !== 'workbuddy' && (!connection.api_key || !connection.model)))
       throw new Error('AI 对话连接配置不完整');
     if (!latest())
       throw new Error('任务已取消');

@@ -810,7 +810,8 @@ export default function ChatSettings(props: any) {
                 placeholder="留空则使用默认模型"
               ></SlInput>
             </NativeView>
-            {vm.config.connection === 'independent' ? (
+            {vm.config.connection === 'independent' &&
+            vm.config.api_protocol !== 'workbuddy' ? (
               <SlButton
                 label="保存并获取模型"
                 variant="outlined"
@@ -981,9 +982,11 @@ export default function ChatSettings(props: any) {
                   modelValue={vm.config.api_protocol}
                   onUpdateModelValue={($event: any) => {
                     vm.config.api_protocol = $event;
-                    // WorkBuddy 本地网关是异步任务，默认给足等待时间
+                    // WorkBuddy 本地网关是异步任务，默认给足等待时间；切回普通协议时收回上限
                     if ($event === 'workbuddy' && vm.config.timeout < 60)
                       vm.config.timeout = 180;
+                    if ($event !== 'workbuddy' && vm.config.timeout > 30)
+                      vm.config.timeout = 30;
                   }}
                   options={[
                     {
