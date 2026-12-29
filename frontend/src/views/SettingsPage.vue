@@ -6,6 +6,7 @@ import PlaybackSettings from './settings/PlaybackSettings.vue';
 import VoiceSettings from './settings/VoiceSettings.vue';
 import ScheduleSettings from './settings/ScheduleSettings.vue';
 import ToolboxSettings from './settings/ToolboxSettings.vue';
+import PendingSettings from './settings/PendingSettings.vue';
 import SlIcon from '../ui/SlIcon.vue';
 import { closePage, navigation } from '../runtime';
 import { state } from '../store';
@@ -18,6 +19,7 @@ const categories = [
   { id: 'voice', title: '语音', subtitle: '监听、口令和搜索', icon: 'record_voice_over', component: VoiceSettings },
   { id: 'schedule', title: '定时', subtitle: '调度规则和执行日志', icon: 'schedule', component: ScheduleSettings },
   { id: 'toolbox', title: '工具箱', subtitle: 'URL、TTS 和操作结果', icon: 'construction', component: ToolboxSettings },
+  { id: 'pending', title: '待同步', subtitle: '本地缺了哪些歌', icon: 'queue_music', component: PendingSettings },
 ];
 const currentCategory = computed(() => categories.find((category) => category.id === (navigation.settingsCategory || 'device')) || categories[0]);
 const showMobileMenu = computed(() => isNarrow.value && !navigation.settingsCategory);

@@ -32,6 +32,8 @@ export interface OnlineSearchResult {
   dedup_key?: string;
   lyric?: string;
   lyric_source?: string;
+  /** 命中该结果的外部源显示名，由 search() 内部回填，仅用于待同步清单展示 */
+  source_name?: string;
 }
 
 // 外部搜索 API 响应
@@ -207,6 +209,8 @@ export class OnlineSearcher {
       const r = await tasks[i];
       if (r) {
         songloft.log.info(`[OnlineSearcher] Hit from source[${i}] "${sources[i].name || sources[i].url}" for keyword: ${keyword}`);
+        // 回填源名供「待同步清单」记录是哪家源给的（接口本身不返回该字段）
+        r.source_name = sources[i].name || `源${i + 1}`;
         return r;
       }
     }

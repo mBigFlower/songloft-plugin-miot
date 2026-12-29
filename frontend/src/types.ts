@@ -279,8 +279,7 @@ export interface LoginChallenge {
   message?: string;
 }
 
-export interface SelectOption {
-  value: string;
+export interface SelectOption {  value: string;
   label: string;
   /**
    * `searchable` 下拉的匹配文本，缺省时回退 `label`。
@@ -290,4 +289,54 @@ export interface SelectOption {
    * （`.playlist-select-item-name` 的 textContent），这里靠该字段还原。
    */
   searchText?: string;
+}
+
+// ===== 待同步歌曲清单 =====
+
+export type PendingSongStatus = 'pending' | 'done' | 'ignored';
+
+export type PendingSongOutcome =
+  | 'external_played'
+  | 'external_failed'
+  | 'not_found'
+  | 'play_failed'
+  | 'artist_missing';
+
+export type PendingSongTrial = 'confirmed' | 'suspected' | 'unknown' | 'none';
+
+export interface PendingSongRecord {
+  id: string;
+  kind: 'song' | 'artist';
+  query: string;
+  title: string;
+  artist: string;
+  outcome: PendingSongOutcome;
+  reason: string;
+  reasons: string[];
+  trial: PendingSongTrial;
+  trialDetail?: string;
+  imported: boolean;
+  sourceName?: string;
+  sourceUrl?: string;
+  durationSec?: number;
+  deviceId?: string;
+  count: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  status: PendingSongStatus;
+}
+
+export interface PendingSongStats {
+  total: number;
+  pending: number;
+  done: number;
+  ignored: number;
+  trial: number;
+  artistMissing: number;
+}
+
+export interface PendingSongPayload {
+  stats: PendingSongStats;
+  count: number;
+  records: PendingSongRecord[];
 }

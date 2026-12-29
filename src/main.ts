@@ -14,6 +14,7 @@ import { AIAnalyzer } from './voicecmd/ai_analyzer';
 import { getDefaultVoiceCommands } from './voicecmd/engine';
 import { IndexingManager } from './indexing/manager';
 import { MemoryService } from './memory';
+import { PendingSongService } from './pending';
 
 // 导入所有handler注册函数
 import { registerAccountHandlers } from './handlers/account';
@@ -28,6 +29,7 @@ import { registerIndexingHandlers } from './handlers/indexing';
 import { registerMemoryHandlers } from './handlers/memory';
 import { registerLyricHandlers } from './handlers/lyric';
 import { registerGroupHandlers } from './handlers/group';
+import { registerPendingSongHandlers } from './handlers/pending';
 import { registerSearchProviderComm } from './handlers/search_registry';
 import { setHostBaseUrl } from './utils/http';
 import { setDebugLog } from './utils/debug';
@@ -74,6 +76,7 @@ let conversationMonitor: ConversationMonitor;
 let voiceEngine: VoiceEngine;
 let indexingManager: IndexingManager;
 let memoryService: MemoryService;
+let pendingSongService: PendingSongService;
 
 async function onInit(): Promise<void> {
   songloft.log.info('MIoT 智能音箱插件初始化...');
@@ -91,6 +94,8 @@ async function onInit(): Promise<void> {
   // 加载分组快照，使 PlaylistManagerMap 能同步把分组设备解析到共享 manager（多房间共用一套播放列表）
   await playlistManagerMap.refreshGroups();
   memoryService = new MemoryService();
+  pendingSongService = new PendingSongService();
+  await pendingSongService.init();
 
   // 注入状态推送依赖（WebSocket 订阅端点 /status/ws 使用）
   initStatusStream(playlistManagerMap, minaService);
@@ -109,7 +114,7 @@ async function onInit(): Promise<void> {
   conversationMonitor = new ConversationMonitor(accountManager, configManager);
   // 注入对话推送依赖（WebSocket 订阅端点 /conversation/ws 使用）
   initConversationStream(conversationMonitor);
-  voiceEngine = new VoiceEngine(configManager, accountManager, minaService, playlistManagerMap, indexingManager, new AIAnalyzer(), memoryService, groupCoordinator);
+  voiceEngine = new VoiceEngine(configManager, accountManager, minaService, playlistManagerMap, indexingManager, new AIAnalyzer(), memoryService, groupCoordinator, pendingSongService);
 
   const executor = new TaskExecutor(configManager, accountManager, minaService, playlistManagerMap, indexingManager, conversationMonitor, groupCoordinator);
   scheduler = new Scheduler(configManager, executor);
@@ -144,6 +149,7 @@ async function onInit(): Promise<void> {
   registerMemoryHandlers(router, memoryService, configManager);
   registerLyricHandlers(router);
   registerGroupHandlers(router, configManager, playlistManagerMap);
+  registerPendingSongHandlers(router, pendingSongService);
 
   // 注册「搜索源候选」的插件间通信入口（其他插件经 comm 自注册）
   registerSearchProviderComm(configManager);

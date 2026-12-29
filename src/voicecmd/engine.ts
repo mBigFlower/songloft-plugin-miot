@@ -17,6 +17,7 @@ import { updateDeviceStatusCache } from '../handlers/playlist';
 import { callHostAPI, getHostAPIBaseUrl } from '../utils/http';
 import { findFavoritesPlaylist } from '../utils/favorites';
 import { MemoryService } from '../memory';
+import { PendingSongService } from '../pending';
 import { SleepTimer, parseTimeDuration, parseSongsCount, detectSleepTimerMode, formatRemaining } from '../sleep_timer';
 import type { PlaylistManager } from '../player/manager';
 import type { SongLocation, ArtistSongLocation } from '../indexing/manager';
@@ -82,6 +83,27 @@ type SongCandidateRaceResult = {
   candidate: SongSearchCandidate;
   rest: PendingCandidateTask[];
 };
+
+/**
+ * 一次点播的搜索轨迹，只服务于「待同步歌曲清单」。
+ *
+ * 为什么不能只看返回值：播放成功时能靠 source 判断走的是本地还是外部，但**全部失败**时
+ * 返回值是 null，无法区分「本地压根没有」和「本地有但播放失败」——而这两种在补歌清单里
+ * 是完全不同的处置方式。所以搜索过程中把候选与失败情况顺手记下来，收尾时一次判定。
+ *
+ * 全部字段可选：并行竞速里本地任务可能还没 settle，此时 localFound 留空，由收尾逻辑
+ * 补一次内存查询确认。
+ */
+interface PlayTrace {
+  localFound?: boolean;
+  externalFound?: boolean;
+  /** 外部候选（播放失败时也要能用它记录直链与时长） */
+  externalSong?: OnlineSearchResult;
+  /** 真正播出来的来源，只有 external_search 需要写清单 */
+  playedSource?: SongSearchCandidate['source'];
+  localPlayFailed?: boolean;
+  externalPlayFailed?: boolean;
+}
 
 /** 口令测试结果（供设置页「口令测试」展示） */
 export interface CommandTestResult {
@@ -198,6 +220,7 @@ export class VoiceEngine {
   private aiAnalyzer: AIAnalyzer;
   private onlineSearcher: OnlineSearcher;
   private memoryService: MemoryService;
+  private pendingSongService: PendingSongService;
   private groupCoordinator?: GroupCoordinator;
   private memoryInitialized: boolean = false;
   private enabled: boolean = false;
@@ -214,6 +237,7 @@ export class VoiceEngine {
     aiAnalyzer?: AIAnalyzer,
     memoryService?: MemoryService,
     groupCoordinator?: GroupCoordinator,
+    pendingSongService?: PendingSongService,
   ) {
     this.configManager = configManager;
     this.accountManager = accountManager;
@@ -224,6 +248,7 @@ export class VoiceEngine {
     this.groupCoordinator = groupCoordinator;
     this.onlineSearcher = new OnlineSearcher(configManager, groupCoordinator);
     this.memoryService = memoryService || new MemoryService();
+    this.pendingSongService = pendingSongService || new PendingSongService();
   }
 
   // ===== 公开方法 =====
@@ -1117,16 +1142,18 @@ export class VoiceEngine {
     const ttsHintText = config.interrupt_tts_hint_text || '正在搜索，请稍候';
     const parallelStart = Date.now();
 
+    const trace: PlayTrace = {};
+
     const searchTask = async (): Promise<PlayedSong | null> => {
       const result = await (async () => {
         switch (priority) {
           case 'local_first':
-            return this.executePlaySongLocalFirst(songName, searchTerm, hint, pm, accountId, deviceId);
+            return this.executePlaySongLocalFirst(songName, searchTerm, hint, pm, accountId, deviceId, trace);
           case 'external_first':
-            return this.executePlaySongExternalFirst(songName, searchTerm, hint, pm, accountId, deviceId);
+            return this.executePlaySongExternalFirst(songName, searchTerm, hint, pm, accountId, deviceId, trace);
           case 'parallel':
           default:
-            return this.executePlaySongParallel(songName, searchTerm, hint, pm, accountId, deviceId);
+            return this.executePlaySongParallel(songName, searchTerm, hint, pm, accountId, deviceId, trace);
         }
       })();
       songloft.log.info(`[VoiceEngine] Parallel search done in ${Date.now() - parallelStart}ms result=${result !== null}`);
@@ -1151,12 +1178,134 @@ export class VoiceEngine {
     songloft.log.info(`[VoiceEngine] Parallel all done in ${Date.now() - parallelStart}ms played=${playedSong !== null} ttsEnabled=${ttsHintEnabled}`);
 
     if (playedSong) {
+      // 本地没命中、由外部源代播 → 进待同步清单（可能是会员试听版，判定交给 pending 模块）
+      if (trace.playedSource === 'external_search' && trace.externalSong) {
+        void this.reportExternalPlayed(trace.externalSong, songName, artist, searchTerm, deviceId);
+      }
       return playedSong;
     }
 
     // 不播「未找到歌曲」：这句 TTS 会把小爱正在放的内容盖掉。
     songloft.log.warn(`[VoiceEngine] Song not found or failed to play: ${songName}`);
+    void this.reportPlayMiss(trace, songName, artist, searchTerm, deviceId);
     return null;
+  }
+
+  /**
+   * 记录「本地没有、外部源代播」。
+   * 拿得到直链就顺手判定是不是会员试听版——判定要走网络探测，交给 pending 服务异步做，
+   * 这里只负责把原始信息递过去，不 await。
+   */
+  private async reportExternalPlayed(
+    song: OnlineSearchResult,
+    query: string,
+    artist: string | undefined,
+    searchTerm: string,
+    deviceId: string,
+  ): Promise<void> {
+    try {
+      // 并行竞速下本地任务可能还没 settle 就先走了外部源。本地其实有这首时不该进清单
+      // （用户听的是外部版本的时序问题，不是缺歌），这里补一次内存查询确认。
+      if (this.indexingManager.isIndexReady()) {
+        const localCandidate = await this.findLocalSongCandidate(searchTerm);
+        if (localCandidate) {
+          songloft.log.info('[VoiceEngine] 外部代播但本地其实有这首，跳过待同步记录: ' + query);
+          return;
+        }
+      }
+
+      const config = await this.configManager.getConfig();
+      // 不入库直接播放只对直链型结果生效；解析型结果会回退到入库，所以仍算已进曲库
+      const isDirectLink = /^https?:\/\//i.test((song.url || '').trim());
+      const imported = config.external_search_no_import && isDirectLink ? false : true;
+      await this.pendingSongService.recordSong(
+        {
+          query,
+          title: song.title,
+          artist: song.artist || artist || '',
+          outcome: 'external_played',
+          reason: '本地曲库没有这首，已由外部搜索源代播',
+          imported,
+          sourceName: song.source_name,
+          sourceUrl: song.url,
+          durationSec: song.duration,
+          deviceId,
+        },
+        song.url,
+        song.duration,
+      );
+    } catch (error) {
+      songloft.log.warn('[VoiceEngine] 记录待同步歌曲失败（不影响播放）: ' + String(error));
+    }
+  }
+
+  /**
+   * 记录一次没播成。原因必须写清楚，因为三种情况的处置方式完全不同：
+   * 本地有但播放失败（文件可能损坏）、外部有但推不出去（直链失效）、两边都没有（真缺歌）。
+   */
+  private async reportPlayMiss(
+    trace: PlayTrace,
+    query: string,
+    artist: string | undefined,
+    searchTerm: string,
+    deviceId: string,
+  ): Promise<void> {
+    try {
+      // 并行竞速里本地任务可能还没 settle，这里补一次内存查询确认本地到底有没有
+      let localFound = trace.localFound;
+      if (localFound === undefined) {
+        const localCandidate = await this.findLocalSongCandidate(searchTerm);
+        localFound = localCandidate !== null;
+      }
+
+      if (localFound) {
+        await this.pendingSongService.recordSong({
+          query,
+          title: query,
+          artist: artist || '',
+          outcome: 'play_failed',
+          reason: '本地曲库有这首，但推流/播放失败',
+          deviceId,
+        });
+        return;
+      }
+
+      if (trace.externalPlayFailed && trace.externalSong) {
+        await this.pendingSongService.recordSong(
+          {
+            query,
+            title: trace.externalSong.title,
+            artist: trace.externalSong.artist || artist || '',
+            outcome: 'external_failed',
+            reason: '本地没有，外部搜索源找到了但播放失败',
+            sourceName: trace.externalSong.source_name,
+            sourceUrl: trace.externalSong.url,
+            durationSec: trace.externalSong.duration,
+            deviceId,
+          },
+          trace.externalSong.url,
+          trace.externalSong.duration,
+        );
+        return;
+      }
+
+      // 索引没建起来时「本地没有」是假象，这种不能写进清单
+      if (!this.indexingManager.isIndexReady()) {
+        songloft.log.warn('[VoiceEngine] 索引未就绪，跳过待同步记录: ' + query);
+        return;
+      }
+
+      await this.pendingSongService.recordSong({
+        query,
+        title: query,
+        artist: artist || '',
+        outcome: 'not_found',
+        reason: '本地和外部搜索都没有找到这首歌',
+        deviceId,
+      });
+    } catch (error) {
+      songloft.log.warn('[VoiceEngine] 记录待同步歌曲失败（不影响播放）: ' + String(error));
+    }
   }
 
   private stripArtistSuffix(argument: string): string {
@@ -1196,6 +1345,15 @@ export class VoiceEngine {
     const artistLocs = this.indexingManager.findSongsByArtist(cleanArtist);
     if (artistLocs.length === 0) {
       songloft.log.warn(`[VoiceEngine] No songs found for artist: ${cleanArtist} (playlistCacheReady=${this.indexingManager.isPlaylistCacheReady()})`);
+      // 歌单缓存没就绪时「找不到歌手」是假象，不能写进待同步清单
+      if (this.indexingManager.isPlaylistCacheReady()) {
+        void this.pendingSongService.recordArtist({
+          query: artistName,
+          artist: cleanArtist,
+          reason: '本地曲库没有这位歌手的任何歌曲',
+          deviceId,
+        }).catch(e => songloft.log.warn('[VoiceEngine] 记录缺失歌手失败: ' + String(e)));
+      }
       await this.minaService.textToSpeech(accountId, deviceId, `未找到歌手${cleanArtist}的歌曲`);
       return null;
     }
@@ -1272,18 +1430,24 @@ export class VoiceEngine {
     pm: PlaylistManager,
     accountId: string,
     deviceId: string,
+    trace: PlayTrace,
   ): Promise<PlayedSong | null> {
     const local = await this.findLocalSongCandidate(searchTerm);
     if (local) {
-      return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId);
+      trace.localFound = true;
+      return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId, trace);
     }
+    trace.localFound = false;
 
     songloft.log.warn(`[VoiceEngine] Song not found locally: ${songName}, trying online search`);
     const external = await this.findExternalSongCandidate(songName, hint);
     if (!external) {
+      trace.externalFound = false;
       return null;
     }
-    return await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId);
+    trace.externalFound = true;
+    trace.externalSong = external.song;
+    return await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId, trace);
   }
 
   private async executePlaySongExternalFirst(
@@ -1293,21 +1457,28 @@ export class VoiceEngine {
     pm: PlaylistManager,
     accountId: string,
     deviceId: string,
+    trace: PlayTrace,
   ): Promise<PlayedSong | null> {
     const external = await this.findExternalSongCandidate(songName, hint);
     if (external) {
-      const played = await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId);
+      trace.externalFound = true;
+      trace.externalSong = external.song;
+      const played = await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId, trace);
       if (played) {
         return played;
       }
       songloft.log.warn(`[VoiceEngine] External search found result but failed to play, falling back to local: ${songName}`);
+    } else {
+      trace.externalFound = false;
     }
 
     const local = await this.findLocalSongCandidate(searchTerm);
     if (!local) {
+      trace.localFound = false;
       return null;
     }
-    return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId);
+    trace.localFound = true;
+    return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId, trace);
   }
 
   /**
@@ -1333,6 +1504,7 @@ export class VoiceEngine {
     pm: PlaylistManager,
     accountId: string,
     deviceId: string,
+    trace: PlayTrace,
   ): Promise<PlayedSong | null> {
     let pending = this.pendingCandidateTasks([
       this.findLocalSongCandidate(searchTerm),
@@ -1349,6 +1521,14 @@ export class VoiceEngine {
       }
       pending = race.rest;
 
+      // 候选只要出现过就说明那个源有这个结果，失败原因要据此归类
+      if (race.candidate.source === 'external_search') {
+        trace.externalFound = true;
+        trace.externalSong = race.candidate.song;
+      } else {
+        trace.localFound = true;
+      }
+
       if (failedSource === null) {
         // warn 级：这一行直接回答「为什么播的是外部搜索结果而不是本地歌曲」。
         songloft.log.warn(`[VoiceEngine] Parallel search selected source=${race.candidate.source}`);
@@ -1359,7 +1539,7 @@ export class VoiceEngine {
         songloft.log.warn(`[VoiceEngine] Parallel fallback: source=${failedSource} found a candidate but failed to play, retrying with source=${race.candidate.source} keyword="${songName}"`);
       }
 
-      const played = await this.playSongCandidate(race.candidate, pm, searchTerm, songName, accountId, deviceId);
+      const played = await this.playSongCandidate(race.candidate, pm, searchTerm, songName, accountId, deviceId, trace);
       if (played) {
         return played;
       }
@@ -1506,7 +1686,7 @@ export class VoiceEngine {
   private async findExternalSongCandidate(
     songName: string,
     hint: { title: string; artist?: string; duration?: number } | null,
-  ): Promise<SongSearchCandidate | null> {
+  ): Promise<Extract<SongSearchCandidate, { source: 'external_search' }> | null> {
     if (!(await this.onlineSearcher.isExternalSearchConfigured())) {
       songloft.log.info('[VoiceEngine] External search not configured, skip online search');
       return null;
@@ -1528,6 +1708,7 @@ export class VoiceEngine {
     requestedSongName: string,
     accountId: string,
     deviceId: string,
+    trace?: PlayTrace,
   ): Promise<PlayedSong | null> {
     // 找到可播候选才打断小爱，然后推本地/在线流。搜不到时本函数不会被调用。
     try {
@@ -1541,10 +1722,12 @@ export class VoiceEngine {
     switch (candidate.source) {
       case 'local_index': {
         const playedLoc = await this.playIndexedSong(candidate.loc, pm, searchTerm, requestedSongName, accountId, deviceId);
+        if (!playedLoc && trace) trace.localPlayFailed = true;
         return playedLoc ? this.playedSongFromLocation(playedLoc) : null;
       }
       case 'remote_song': {
         const played = await this.playStandaloneSong(candidate.song, pm);
+        if (!played && trace) trace.localPlayFailed = true;
         return played ? {
           songId: candidate.song.id,
           songName: candidate.song.title,
@@ -1558,10 +1741,18 @@ export class VoiceEngine {
         const played = await this.onlineSearcher.playSearchResult(
           candidate.song, accountId, deviceId, this.minaService, this.indexingManager, pm,
         );
-        return played ? {
+        if (!played) {
+          if (trace) trace.externalPlayFailed = true;
+          return null;
+        }
+        if (trace) {
+          trace.playedSource = 'external_search';
+          trace.externalSong = candidate.song;
+        }
+        return {
           songName: candidate.song.title,
           artist: candidate.song.artist || '',
-        } : null;
+        };
       }
     }
   }
